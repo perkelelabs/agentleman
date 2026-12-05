@@ -36,6 +36,7 @@ pub enum IpcRequest {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
         pid: Option<u32>,
         reply: SyncSender<String>,
     },
@@ -43,6 +44,7 @@ pub enum IpcRequest {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
     },
@@ -154,6 +156,11 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .unwrap_or("cli")
                 .to_string();
+            let detail = val
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
 
             if tx
@@ -161,6 +168,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     id,
                     label,
                     source,
+                    detail,
                     pid,
                     reply: reply_tx,
                 })
@@ -186,6 +194,11 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .unwrap_or("cli")
                 .to_string();
+            let detail = val
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
             let outcome = val
                 .get("outcome")
                 .and_then(Value::as_str)
@@ -197,6 +210,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     id,
                     label,
                     source,
+                    detail,
                     outcome,
                     reply: reply_tx,
                 })
@@ -283,6 +297,7 @@ pub fn send_start(
     id: &str,
     label: &str,
     source: &str,
+    detail: Option<&str>,
     pid: Option<u32>,
     timeout: Duration,
 ) -> Result<Value, String> {
@@ -293,6 +308,7 @@ pub fn send_start(
             "id": id,
             "label": label,
             "source": source,
+            "detail": detail,
             "pid": pid,
         }),
         timeout,
@@ -303,6 +319,7 @@ pub fn send_stop(
     id: &str,
     label: &str,
     source: &str,
+    detail: Option<&str>,
     outcome: AgentOutcome,
     timeout: Duration,
 ) -> Result<Value, String> {
@@ -313,6 +330,7 @@ pub fn send_stop(
             "id": id,
             "label": label,
             "source": source,
+            "detail": detail,
             "outcome": outcome.as_str(),
         }),
         timeout,

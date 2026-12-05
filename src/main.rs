@@ -1494,7 +1494,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             pid,
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
-            match ipc::send_start(id, lbl, source, *pid, Duration::from_millis(500)) {
+            match ipc::send_start(id, lbl, source, None, *pid, Duration::from_millis(500)) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1518,7 +1518,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let out = AgentOutcome::from(*outcome);
-            match ipc::send_stop(id, lbl, source, out, Duration::from_millis(500)) {
+            match ipc::send_stop(id, lbl, source, None, out, Duration::from_millis(500)) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1590,16 +1590,42 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     };
 
     match action {
-        HookAction::Start { id, label, source } | HookAction::KeepAlive { id, label, source } => {
-            let _ = ipc::send_start(&id, &label, &source, None, Duration::from_millis(250));
+        HookAction::Start {
+            id,
+            label,
+            source,
+            detail,
+        }
+        | HookAction::KeepAlive {
+            id,
+            label,
+            source,
+            detail,
+        } => {
+            let _ = ipc::send_start(
+                &id,
+                &label,
+                &source,
+                detail.as_deref(),
+                None,
+                Duration::from_millis(250),
+            );
         }
         HookAction::Stop {
             id,
             label,
             source,
+            detail,
             outcome,
         } => {
-            let res = ipc::send_stop(&id, &label, &source, outcome, Duration::from_millis(250));
+            let res = ipc::send_stop(
+                &id,
+                &label,
+                &source,
+                detail.as_deref(),
+                outcome,
+                Duration::from_millis(250),
+            );
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
                 spawn_detached_sound(outcome);
             }
@@ -1703,12 +1729,18 @@ fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let short_id = if id.len() > 12 { &id[..12] } else { id };
+            let detail_suffix = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(|d| format!("  \"{}\"", d))
+                .unwrap_or_default();
             println!(
-                "           {}  {}  {}  {}",
+                "           {}  {}  {}  {}{}",
                 style.cyan(&format!("[{src}]")),
                 lbl,
                 format_duration(Duration::from_secs(secs)),
-                style.dim(short_id)
+                style.dim(short_id),
+                style.dim(&detail_suffix)
             );
         }
     }
@@ -1739,13 +1771,19 @@ fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
                 "canceled" => style.yellow(outcome),
                 _ => style.green(outcome),
             };
+            let detail_suffix = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(|d| format!("  \"{}\"", d))
+                .unwrap_or_default();
             println!(
-                "           {}  {}  {}  {}  {}",
+                "           {}  {}  {}  {}  {}{}",
                 style.dim(&format!("[{src}]")),
                 lbl,
                 outcome_styled,
                 dur,
-                style.dim(&format!("({} ago)", format_duration(Duration::from_secs(ago))))
+                style.dim(&format!("({} ago)", format_duration(Duration::from_secs(ago)))),
+                style.dim(&detail_suffix)
             );
         }
     }

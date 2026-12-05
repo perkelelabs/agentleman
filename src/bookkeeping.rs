@@ -50,6 +50,7 @@ pub struct AgentEntry {
     pub id: String,
     pub label: String,
     pub source: String,
+    pub detail: Option<String>,
     pub pid: Option<u32>,
     pub started_at: Duration,
     pub last_seen: Duration,
@@ -60,6 +61,7 @@ pub struct FinishedAgent {
     pub id: String,
     pub label: String,
     pub source: String,
+    pub detail: Option<String>,
     pub duration: Option<Duration>,
     pub outcome: AgentOutcome,
     pub finished_at: Duration,
@@ -94,6 +96,9 @@ pub struct StartEffects {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopEffects {
     pub was_tracked: bool,
+    pub label: String,
+    pub source: String,
+    pub detail: Option<String>,
     pub remaining_active: usize,
     pub duration: Option<Duration>,
     pub sound: Option<SoundKind>,
@@ -167,6 +172,7 @@ impl Bookkeeper {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
         pid: Option<u32>,
         lid_closed: bool,
     ) -> StartEffects {
@@ -183,6 +189,9 @@ impl Bookkeeper {
             if !source.is_empty() {
                 entry.source = source;
             }
+            if detail.is_some() {
+                entry.detail = detail;
+            }
             if pid.is_some() {
                 entry.pid = pid;
             }
@@ -194,6 +203,7 @@ impl Bookkeeper {
                     id,
                     label,
                     source,
+                    detail,
                     pid,
                     started_at: now,
                     last_seen: now,
@@ -220,6 +230,7 @@ impl Bookkeeper {
         id: &str,
         fallback_label: &str,
         fallback_source: &str,
+        detail: Option<String>,
         outcome: AgentOutcome,
         lid_closed: bool,
     ) -> StopEffects {
@@ -227,23 +238,26 @@ impl Bookkeeper {
         let was_tracked = removed.is_some();
         let remaining_active = self.active.len();
 
-        let (label, source, duration) = match removed {
+        let (label, source, resolved_detail, duration) = match removed {
             Some(entry) => (
                 entry.label,
                 entry.source,
+                detail.or(entry.detail),
                 Some(now.saturating_sub(entry.started_at)),
             ),
             None => (
                 fallback_label.to_string(),
                 fallback_source.to_string(),
+                detail,
                 None,
             ),
         };
 
         self.recent.push_front(FinishedAgent {
             id: id.to_string(),
-            label,
-            source,
+            label: label.clone(),
+            source: source.clone(),
+            detail: resolved_detail.clone(),
             duration,
             outcome,
             finished_at: now,
@@ -282,6 +296,9 @@ impl Bookkeeper {
 
         StopEffects {
             was_tracked,
+            label,
+            source,
+            detail: resolved_detail,
             remaining_active,
             duration,
             sound,
@@ -384,16 +401,19 @@ pub enum HookAction {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
     },
     KeepAlive {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
     },
     Stop {
         id: String,
         label: String,
         source: String,
+        detail: Option<String>,
         outcome: AgentOutcome,
     },
 }
@@ -420,6 +440,71 @@ pub fn sanitize_field(raw: &str) -> String {
         })
         .collect();
     cleaned.trim().to_string()
+}
+
+pub fn truncate_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        Some(collapsed)
+    } else {
+        let keep = max_chars.saturating_sub(3);
+        let prefix: String = collapsed.chars().take(keep).collect();
+        Some(format!("{}...", prefix.trim_end()))
+    }
+}
+
+/// Formats a concise desktop notification `(summary, body)` when an agent stops.
+pub fn format_stop_notification(
+    label: &str,
+    source: &str,
+    outcome: AgentOutcome,
+    duration: Option<Duration>,
+    detail: Option<&str>,
+    remaining_active: usize,
+    idle_suspend_secs: Option<u64>,
+) -> (String, String) {
+    let dur_suffix = duration
+        .map(|d| format!(" ({})", crate::common::format_duration(d)))
+        .unwrap_or_default();
+    let verb = match outcome {
+        AgentOutcome::Error => "stopped with error",
+        AgentOutcome::Canceled => "canceled",
+        AgentOutcome::Done => "finished",
+    };
+    let summary = format!("{label} {verb}{dur_suffix}");
+
+    let mut lines = Vec::new();
+    if let Some(d) = detail.and_then(|s| truncate_snippet(s, 90)) {
+        lines.push(d);
+    }
+
+    let mut meta = Vec::new();
+    if !source.is_empty() {
+        meta.push(format!("[{source}]"));
+    }
+    if let Some(secs) = idle_suspend_secs {
+        meta.push(format!("All agents done, suspending in {secs}s."));
+    } else if remaining_active == 1 {
+        meta.push("1 other agent still running.".to_string());
+    } else if remaining_active > 1 {
+        meta.push(format!("{remaining_active} other agents still running."));
+    }
+
+    if !meta.is_empty() {
+        lines.push(meta.join(" "));
+    }
+
+    let body = if lines.is_empty() {
+        format!("{label} ({}).", outcome.as_str())
+    } else {
+        lines.join("\n")
+    };
+
+    (summary, body)
 }
 
 /// Parses a hook JSON payload (Antigravity CLI `agy` or Claude Code) from stdin into a
@@ -470,11 +555,20 @@ pub fn parse_hook_payload(
         })
         .unwrap_or_else(|| inferred_source.clone());
 
+    let detail = obj
+        .and_then(|m| {
+            m.get("lastUserInput")
+                .or_else(|| m.get("prompt"))
+                .and_then(Value::as_str)
+        })
+        .and_then(|s| truncate_snippet(s, 90));
+
     match event {
         HookEvent::Start => HookAction::Start {
             id,
             label,
             source: inferred_source,
+            detail,
         },
         HookEvent::Stop => {
             let outcome = obj
@@ -502,12 +596,14 @@ pub fn parse_hook_payload(
                     id,
                     label,
                     source: inferred_source,
+                    detail,
                 }
             } else {
                 HookAction::Stop {
                     id,
                     label,
                     source: inferred_source,
+                    detail,
                     outcome,
                 }
             }
@@ -717,6 +813,7 @@ mod tests {
             "conv-1".into(),
             "agentleman".into(),
             "agy".into(),
+            Some("Fix tests".into()),
             None,
             false,
         );
@@ -731,12 +828,14 @@ mod tests {
             "agentleman".into(),
             "agy".into(),
             None,
+            None,
             false,
         );
         assert!(!s2.is_new);
         assert_eq!(s2.active_count, 1);
         assert_eq!(bk.active_agents()[0].started_at, Duration::from_secs(10));
         assert_eq!(bk.active_agents()[0].last_seen, Duration::from_secs(25));
+        assert_eq!(bk.active_agents()[0].detail.as_deref(), Some("Fix tests"));
     }
 
     #[test]
@@ -748,6 +847,7 @@ mod tests {
             "repo-a".into(),
             "agy".into(),
             None,
+            None,
             false,
         );
         bk.on_start(
@@ -755,6 +855,7 @@ mod tests {
             "b".into(),
             "repo-b".into(),
             "agy".into(),
+            None,
             None,
             false,
         );
@@ -765,6 +866,7 @@ mod tests {
             "a",
             "repo-a",
             "agy",
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -781,6 +883,7 @@ mod tests {
             "b",
             "repo-b",
             "agy",
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -811,6 +914,7 @@ mod tests {
             "repo".into(),
             "agy".into(),
             None,
+            None,
             true,
         );
         let eff = bk.on_stop(
@@ -818,6 +922,7 @@ mod tests {
             "a",
             "repo",
             "agy",
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -830,6 +935,7 @@ mod tests {
             "repo".into(),
             "agy".into(),
             None,
+            None,
             true,
         );
         assert!(s.canceled_idle_countdown);
@@ -841,6 +947,7 @@ mod tests {
             "b",
             "repo",
             "agy",
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -858,6 +965,7 @@ mod tests {
             "unknown-id",
             "proj",
             "agy",
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -870,12 +978,13 @@ mod tests {
     #[test]
     fn canceled_stop_is_silent_and_error_plays_error_chime() {
         let mut bk = test_bookkeeper();
-        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, false);
+        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, false);
         let eff = bk.on_stop(
             Duration::from_secs(5),
             "a",
             "x",
             "agy",
+            None,
             AgentOutcome::Canceled,
             false,
         );
@@ -888,6 +997,7 @@ mod tests {
             "x".into(),
             "agy".into(),
             None,
+            None,
             false,
         );
         let eff_err = bk.on_stop(
@@ -895,6 +1005,7 @@ mod tests {
             "b",
             "x",
             "agy",
+            None,
             AgentOutcome::Error,
             false,
         );
@@ -904,7 +1015,7 @@ mod tests {
     #[test]
     fn manual_holders_and_safety_trip_yield_guard_control() {
         let mut bk = test_bookkeeper();
-        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, true);
+        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, true);
         assert!(bk.should_hold_guard(true, 0));
         assert!(!bk.should_hold_guard(true, 1));
 
@@ -923,6 +1034,7 @@ mod tests {
             "with-pid".into(),
             "build".into(),
             "cli".into(),
+            None,
             Some(9999),
             false,
         );
@@ -931,6 +1043,7 @@ mod tests {
             "no-pid".into(),
             "agy-job".into(),
             "agy".into(),
+            None,
             None,
             false,
         );
@@ -953,6 +1066,7 @@ mod tests {
         let agy_start = r#"{
             "conversationId": "bfa1bf62-aa1b-42c4-aed8-067650ee423d",
             "cwd": "/home/mpa/Projects/agentleman",
+            "lastUserInput": "Fix the failing\nunit test",
             "hookEventName": "PreInvocation",
             "invocationNum": 1
         }"#;
@@ -962,6 +1076,7 @@ mod tests {
                 id: "bfa1bf62-aa1b-42c4-aed8-067650ee423d".into(),
                 label: "agentleman".into(),
                 source: "agy".into(),
+                detail: Some("Fix the failing unit test".into()),
             }
         );
 
@@ -978,12 +1093,14 @@ mod tests {
                 id: "c1".into(),
                 label: "agentleman".into(),
                 source: "agy".into(),
+                detail: None,
             }
         );
 
         let agy_done = r#"{
             "conversationId": "c1",
             "cwd": "/home/mpa/Projects/agentleman",
+            "lastUserInput": "Add desktop notification",
             "terminationReason": "NO_TOOL_CALL",
             "fullyIdle": true
         }"#;
@@ -993,6 +1110,7 @@ mod tests {
                 id: "c1".into(),
                 label: "agentleman".into(),
                 source: "agy".into(),
+                detail: Some("Add desktop notification".into()),
                 outcome: AgentOutcome::Done,
             }
         );
@@ -1008,8 +1126,42 @@ mod tests {
                 id: "sess-42".into(),
                 label: "lapmode".into(),
                 source: "claude".into(),
+                detail: None,
                 outcome: AgentOutcome::Done,
             }
+        );
+    }
+
+    #[test]
+    fn format_stop_notification_includes_label_duration_snippet_and_state() {
+        let (title, body) = format_stop_notification(
+            "lapmode",
+            "agy",
+            AgentOutcome::Done,
+            Some(Duration::from_secs(74)),
+            Some("lisää ilmoitus kun agentti valmistuu"),
+            1,
+            None,
+        );
+        assert_eq!(title, "lapmode finished (01:14)");
+        assert!(body.contains("lisää ilmoitus kun agentti valmistuu"));
+        assert!(body.contains("[agy] 1 other agent still running."));
+
+        let (title2, body2) = format_stop_notification(
+            "agentleman",
+            "agy",
+            AgentOutcome::Error,
+            None,
+            None,
+            0,
+            Some(30),
+        );
+        assert_eq!(title2, "agentleman stopped with error");
+        assert!(body2.contains("All agents done, suspending in 30s."));
+
+        assert_eq!(
+            truncate_snippet("ääkkösiä ja tosi pitkä teksti", 12).as_deref(),
+            Some("ääkkösiä...")
         );
     }
 

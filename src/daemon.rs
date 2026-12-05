@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::bookkeeping::{AgentOutcome, Bookkeeper, BookkeeperConfig};
+use crate::bookkeeping::{
+    AgentOutcome, Bookkeeper, BookkeeperConfig, format_stop_notification,
+};
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
 use crate::platform::{self, WakeGuard};
@@ -164,6 +166,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             id,
                             label,
                             source,
+                            detail,
                             pid,
                             reply,
                         } => {
@@ -173,6 +176,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 id.clone(),
                                 label.clone(),
                                 source.clone(),
+                                detail,
                                 pid,
                                 lid_closed,
                             );
@@ -210,6 +214,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             id,
                             label,
                             source,
+                            detail,
                             outcome,
                             reply,
                         } => {
@@ -219,6 +224,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &id,
                                 &label,
                                 &source,
+                                detail,
                                 outcome,
                                 lid_closed,
                             );
@@ -236,7 +242,9 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 .map(|d| format!(" ({})", format_duration(d)))
                                 .unwrap_or_default();
                             eprintln!(
-                                "[agentleman-daemon] stop   [{source}] {label} ({id}) {}{dur_txt} -> {} active",
+                                "[agentleman-daemon] stop   [{}] {} ({id}) {}{dur_txt} -> {} active",
+                                eff.source,
+                                eff.label,
                                 outcome.as_str(),
                                 eff.remaining_active
                             );
@@ -250,22 +258,24 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 }
                             }
 
-                            if lid_closed && outcome != AgentOutcome::Canceled {
-                                if eff.started_idle_countdown {
-                                    let grace_s = cfg.bookkeeping.idle_grace.as_secs();
-                                    let body = format!(
-                                        "{label} finished{dur_txt}. Suspending in {grace_s}s if no new agent starts."
-                                    );
-                                    platform::notify("agentleman: all agents finished", &body, false);
+                            if outcome != AgentOutcome::Canceled {
+                                let suspend_secs = if eff.started_idle_countdown {
+                                    Some(cfg.bookkeeping.idle_grace.as_secs())
                                 } else {
-                                    let rem = eff.remaining_active;
-                                    let body = if rem > 0 {
-                                        format!("{label} ({}) {dur_txt} - {rem} still running.", outcome.as_str())
-                                    } else {
-                                        format!("{label} ({}) {dur_txt}.", outcome.as_str())
-                                    };
-                                    platform::notify("agentleman: agent finished", &body, false);
-                                }
+                                    None
+                                };
+                                let (title, body) = format_stop_notification(
+                                    &eff.label,
+                                    &eff.source,
+                                    outcome,
+                                    eff.duration,
+                                    eff.detail.as_deref(),
+                                    eff.remaining_active,
+                                    suspend_secs,
+                                );
+                                thread::spawn(move || {
+                                    platform::notify(&title, &body, false);
+                                });
                             }
 
                             if eff.started_idle_countdown {
@@ -312,6 +322,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "id": a.id,
                                         "label": a.label,
                                         "source": a.source,
+                                        "detail": a.detail,
                                         "pid": a.pid,
                                         "elapsed_secs": now.saturating_sub(a.started_at).as_secs(),
                                         "last_seen_ago_secs": now.saturating_sub(a.last_seen).as_secs(),
@@ -326,6 +337,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "id": f.id,
                                         "label": f.label,
                                         "source": f.source,
+                                        "detail": f.detail,
                                         "outcome": f.outcome.as_str(),
                                         "duration_secs": f.duration.map(|d| d.as_secs()),
                                         "ago_secs": now.saturating_sub(f.finished_at).as_secs(),
