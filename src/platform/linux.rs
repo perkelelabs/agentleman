@@ -1884,3 +1884,46 @@ pub fn notify(summary: &str, body: &str, critical: bool) {
         ),
     );
 }
+
+/// Sends a clickable GNOME desktop notification associated with Kukka (`dev.kukka.Kukka`)
+/// whose default click action activates `app.show-pane(pane_id)` so clicking the banner
+/// raises Kukka and jumps straight to the exact tab and split pane where the agent ran.
+pub fn notify_kukka_pane(
+    notif_id: &str,
+    pane_id: u64,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    let sconn =
+        Connection::session().map_err(|e| format!("session D-Bus connection failed: {e}"))?;
+    let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+    props.insert("title", Value::Str(title.into()));
+    props.insert("body", Value::Str(body.into()));
+    props.insert("priority", Value::Str("normal".into()));
+    props.insert("default-action", Value::Str("app.show-pane".into()));
+    props.insert("default-action-target", Value::U64(pane_id));
+    sconn
+        .call_method(
+            Some("org.gtk.Notifications"),
+            "/org/gtk/Notifications",
+            Some("org.gtk.Notifications"),
+            "AddNotification",
+            &("dev.kukka.Kukka", notif_id, props),
+        )
+        .map_err(|e| format!("org.gtk.Notifications AddNotification failed: {e}"))?;
+    Ok(())
+}
+
+/// Dismisses a previously posted clickable Kukka notification (e.g. when a new turn starts).
+pub fn dismiss_kukka_notification(notif_id: &str) {
+    let Ok(sconn) = Connection::session() else {
+        return;
+    };
+    let _ = sconn.call_method(
+        Some("org.gtk.Notifications"),
+        "/org/gtk/Notifications",
+        Some("org.gtk.Notifications"),
+        "RemoveNotification",
+        &("dev.kukka.Kukka", notif_id),
+    );
+}

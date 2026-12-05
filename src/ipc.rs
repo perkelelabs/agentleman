@@ -37,6 +37,7 @@ pub enum IpcRequest {
         label: String,
         source: String,
         detail: Option<String>,
+        kukka_pane: Option<u64>,
         pid: Option<u32>,
         reply: SyncSender<String>,
     },
@@ -45,6 +46,7 @@ pub enum IpcRequest {
         label: String,
         source: String,
         detail: Option<String>,
+        kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
     },
@@ -161,6 +163,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty());
+            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
 
             if tx
@@ -169,6 +172,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     label,
                     source,
                     detail,
+                    kukka_pane,
                     pid,
                     reply: reply_tx,
                 })
@@ -199,6 +203,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty());
+            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let outcome = val
                 .get("outcome")
                 .and_then(Value::as_str)
@@ -211,6 +216,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     label,
                     source,
                     detail,
+                    kukka_pane,
                     outcome,
                     reply: reply_tx,
                 })
@@ -298,6 +304,7 @@ pub fn send_start(
     label: &str,
     source: &str,
     detail: Option<&str>,
+    kukka_pane: Option<u64>,
     pid: Option<u32>,
     timeout: Duration,
 ) -> Result<Value, String> {
@@ -309,6 +316,7 @@ pub fn send_start(
             "label": label,
             "source": source,
             "detail": detail,
+            "kukka_pane": kukka_pane,
             "pid": pid,
         }),
         timeout,
@@ -320,6 +328,7 @@ pub fn send_stop(
     label: &str,
     source: &str,
     detail: Option<&str>,
+    kukka_pane: Option<u64>,
     outcome: AgentOutcome,
     timeout: Duration,
 ) -> Result<Value, String> {
@@ -331,6 +340,7 @@ pub fn send_stop(
             "label": label,
             "source": source,
             "detail": detail,
+            "kukka_pane": kukka_pane,
             "outcome": outcome.as_str(),
         }),
         timeout,

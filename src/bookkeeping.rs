@@ -51,6 +51,7 @@ pub struct AgentEntry {
     pub label: String,
     pub source: String,
     pub detail: Option<String>,
+    pub kukka_pane: Option<u64>,
     pub pid: Option<u32>,
     pub started_at: Duration,
     pub last_seen: Duration,
@@ -62,6 +63,7 @@ pub struct FinishedAgent {
     pub label: String,
     pub source: String,
     pub detail: Option<String>,
+    pub kukka_pane: Option<u64>,
     pub duration: Option<Duration>,
     pub outcome: AgentOutcome,
     pub finished_at: Duration,
@@ -99,6 +101,7 @@ pub struct StopEffects {
     pub label: String,
     pub source: String,
     pub detail: Option<String>,
+    pub kukka_pane: Option<u64>,
     pub remaining_active: usize,
     pub duration: Option<Duration>,
     pub sound: Option<SoundKind>,
@@ -173,6 +176,7 @@ impl Bookkeeper {
         label: String,
         source: String,
         detail: Option<String>,
+        kukka_pane: Option<u64>,
         pid: Option<u32>,
         lid_closed: bool,
     ) -> StartEffects {
@@ -192,6 +196,9 @@ impl Bookkeeper {
             if detail.is_some() {
                 entry.detail = detail;
             }
+            if kukka_pane.is_some() {
+                entry.kukka_pane = kukka_pane;
+            }
             if pid.is_some() {
                 entry.pid = pid;
             }
@@ -204,6 +211,7 @@ impl Bookkeeper {
                     label,
                     source,
                     detail,
+                    kukka_pane,
                     pid,
                     started_at: now,
                     last_seen: now,
@@ -231,6 +239,7 @@ impl Bookkeeper {
         fallback_label: &str,
         fallback_source: &str,
         detail: Option<String>,
+        kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         lid_closed: bool,
     ) -> StopEffects {
@@ -238,17 +247,19 @@ impl Bookkeeper {
         let was_tracked = removed.is_some();
         let remaining_active = self.active.len();
 
-        let (label, source, resolved_detail, duration) = match removed {
+        let (label, source, resolved_detail, resolved_pane, duration) = match removed {
             Some(entry) => (
                 entry.label,
                 entry.source,
                 detail.or(entry.detail),
+                kukka_pane.or(entry.kukka_pane),
                 Some(now.saturating_sub(entry.started_at)),
             ),
             None => (
                 fallback_label.to_string(),
                 fallback_source.to_string(),
                 detail,
+                kukka_pane,
                 None,
             ),
         };
@@ -258,6 +269,7 @@ impl Bookkeeper {
             label: label.clone(),
             source: source.clone(),
             detail: resolved_detail.clone(),
+            kukka_pane: resolved_pane,
             duration,
             outcome,
             finished_at: now,
@@ -299,6 +311,7 @@ impl Bookkeeper {
             label,
             source,
             detail: resolved_detail,
+            kukka_pane: resolved_pane,
             remaining_active,
             duration,
             sound,
@@ -455,6 +468,10 @@ pub fn truncate_snippet(raw: &str, max_chars: usize) -> Option<String> {
         let prefix: String = collapsed.chars().take(keep).collect();
         Some(format!("{}...", prefix.trim_end()))
     }
+}
+
+pub fn notification_id(agent_id: &str) -> String {
+    format!("agentleman-{}", sanitize_field(agent_id))
 }
 
 /// Formats a concise desktop notification `(summary, body)` when an agent stops.
@@ -814,6 +831,7 @@ mod tests {
             "agentleman".into(),
             "agy".into(),
             Some("Fix tests".into()),
+            Some(80),
             None,
             false,
         );
@@ -829,6 +847,7 @@ mod tests {
             "agy".into(),
             None,
             None,
+            None,
             false,
         );
         assert!(!s2.is_new);
@@ -836,6 +855,7 @@ mod tests {
         assert_eq!(bk.active_agents()[0].started_at, Duration::from_secs(10));
         assert_eq!(bk.active_agents()[0].last_seen, Duration::from_secs(25));
         assert_eq!(bk.active_agents()[0].detail.as_deref(), Some("Fix tests"));
+        assert_eq!(bk.active_agents()[0].kukka_pane, Some(80));
     }
 
     #[test]
@@ -847,6 +867,7 @@ mod tests {
             "repo-a".into(),
             "agy".into(),
             None,
+            Some(12),
             None,
             false,
         );
@@ -856,6 +877,7 @@ mod tests {
             "repo-b".into(),
             "agy".into(),
             None,
+            Some(34),
             None,
             false,
         );
@@ -867,10 +889,12 @@ mod tests {
             "repo-a",
             "agy",
             None,
+            None,
             AgentOutcome::Done,
             true,
         );
         assert!(eff1.was_tracked);
+        assert_eq!(eff1.kukka_pane, Some(12));
         assert_eq!(eff1.remaining_active, 1);
         assert_eq!(eff1.duration, Some(Duration::from_secs(40)));
         assert_eq!(eff1.sound, Some(SoundKind::AgentDone));
@@ -884,10 +908,12 @@ mod tests {
             "repo-b",
             "agy",
             None,
+            None,
             AgentOutcome::Done,
             true,
         );
         assert!(eff2.was_tracked);
+        assert_eq!(eff2.kukka_pane, Some(34));
         assert_eq!(eff2.remaining_active, 0);
         assert_eq!(eff2.sound, Some(SoundKind::AllAgentsDone));
         assert!(eff2.started_idle_countdown);
@@ -915,6 +941,7 @@ mod tests {
             "agy".into(),
             None,
             None,
+            None,
             true,
         );
         let eff = bk.on_stop(
@@ -922,6 +949,7 @@ mod tests {
             "a",
             "repo",
             "agy",
+            None,
             None,
             AgentOutcome::Done,
             true,
@@ -936,6 +964,7 @@ mod tests {
             "agy".into(),
             None,
             None,
+            None,
             true,
         );
         assert!(s.canceled_idle_countdown);
@@ -947,6 +976,7 @@ mod tests {
             "b",
             "repo",
             "agy",
+            None,
             None,
             AgentOutcome::Done,
             true,
@@ -966,6 +996,7 @@ mod tests {
             "proj",
             "agy",
             None,
+            None,
             AgentOutcome::Done,
             true,
         );
@@ -978,12 +1009,13 @@ mod tests {
     #[test]
     fn canceled_stop_is_silent_and_error_plays_error_chime() {
         let mut bk = test_bookkeeper();
-        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, false);
+        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, None, false);
         let eff = bk.on_stop(
             Duration::from_secs(5),
             "a",
             "x",
             "agy",
+            None,
             None,
             AgentOutcome::Canceled,
             false,
@@ -998,6 +1030,7 @@ mod tests {
             "agy".into(),
             None,
             None,
+            None,
             false,
         );
         let eff_err = bk.on_stop(
@@ -1005,6 +1038,7 @@ mod tests {
             "b",
             "x",
             "agy",
+            None,
             None,
             AgentOutcome::Error,
             false,
@@ -1015,7 +1049,7 @@ mod tests {
     #[test]
     fn manual_holders_and_safety_trip_yield_guard_control() {
         let mut bk = test_bookkeeper();
-        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, true);
+        bk.on_start(Duration::ZERO, "a".into(), "x".into(), "agy".into(), None, None, None, true);
         assert!(bk.should_hold_guard(true, 0));
         assert!(!bk.should_hold_guard(true, 1));
 
@@ -1035,6 +1069,7 @@ mod tests {
             "build".into(),
             "cli".into(),
             None,
+            None,
             Some(9999),
             false,
         );
@@ -1043,6 +1078,7 @@ mod tests {
             "no-pid".into(),
             "agy-job".into(),
             "agy".into(),
+            None,
             None,
             None,
             false,

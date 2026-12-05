@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::bookkeeping::{
-    AgentOutcome, Bookkeeper, BookkeeperConfig, format_stop_notification,
+    AgentOutcome, Bookkeeper, BookkeeperConfig, format_stop_notification, notification_id,
 };
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
@@ -167,6 +167,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             label,
                             source,
                             detail,
+                            kukka_pane,
                             pid,
                             reply,
                         } => {
@@ -177,6 +178,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 label.clone(),
                                 source.clone(),
                                 detail,
+                                kukka_pane,
                                 pid,
                                 lid_closed,
                             );
@@ -193,6 +195,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     "[agentleman-daemon] start  [{source}] {label} ({id}) -> {} active",
                                     eff.active_count
                                 );
+                                // Clear any stale "finished" notification for this conversation
+                                let nid = notification_id(&id);
+                                thread::spawn(move || {
+                                    platform::dismiss_kukka_notification(&nid);
+                                });
                             }
                             if eff.canceled_idle_countdown {
                                 eprintln!(
@@ -215,6 +222,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             label,
                             source,
                             detail,
+                            kukka_pane,
                             outcome,
                             reply,
                         } => {
@@ -225,6 +233,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &label,
                                 &source,
                                 detail,
+                                kukka_pane,
                                 outcome,
                                 lid_closed,
                             );
@@ -273,7 +282,16 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     eff.remaining_active,
                                     suspend_secs,
                                 );
+                                let nid = notification_id(&id);
+                                let pane = eff.kukka_pane;
                                 thread::spawn(move || {
+                                    if let Some(pane_id) = pane {
+                                        if platform::notify_kukka_pane(&nid, pane_id, &title, &body)
+                                            .is_ok()
+                                        {
+                                            return;
+                                        }
+                                    }
                                     platform::notify(&title, &body, false);
                                 });
                             }
@@ -323,6 +341,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "label": a.label,
                                         "source": a.source,
                                         "detail": a.detail,
+                                        "kukka_pane": a.kukka_pane,
                                         "pid": a.pid,
                                         "elapsed_secs": now.saturating_sub(a.started_at).as_secs(),
                                         "last_seen_ago_secs": now.saturating_sub(a.last_seen).as_secs(),
@@ -338,6 +357,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "label": f.label,
                                         "source": f.source,
                                         "detail": f.detail,
+                                        "kukka_pane": f.kukka_pane,
                                         "outcome": f.outcome.as_str(),
                                         "duration_secs": f.duration.map(|d| d.as_secs()),
                                         "ago_secs": now.saturating_sub(f.finished_at).as_secs(),

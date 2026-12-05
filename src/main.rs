@@ -1494,7 +1494,8 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             pid,
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
-            match ipc::send_start(id, lbl, source, None, *pid, Duration::from_millis(500)) {
+            let pane = detect_kukka_pane();
+            match ipc::send_start(id, lbl, source, None, pane, *pid, Duration::from_millis(500)) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1518,7 +1519,8 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let out = AgentOutcome::from(*outcome);
-            match ipc::send_stop(id, lbl, source, None, out, Duration::from_millis(500)) {
+            let pane = detect_kukka_pane();
+            match ipc::send_stop(id, lbl, source, None, pane, out, Duration::from_millis(500)) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1576,12 +1578,19 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
     }
 }
 
+fn detect_kukka_pane() -> Option<u64> {
+    env::var("KUKKA_PANE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     let mut raw = String::new();
     if !io::stdin().is_terminal() {
         let _ = io::stdin().read_to_string(&mut raw);
     }
 
+    let pane = detect_kukka_pane();
     let action = parse_hook_payload(&raw, event, Some(source));
     let resolved_source = match &action {
         HookAction::Start { source, .. }
@@ -1607,6 +1616,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 &label,
                 &source,
                 detail.as_deref(),
+                pane,
                 None,
                 Duration::from_millis(250),
             );
@@ -1623,6 +1633,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 &label,
                 &source,
                 detail.as_deref(),
+                pane,
                 outcome,
                 Duration::from_millis(250),
             );
