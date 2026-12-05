@@ -1,0 +1,621 @@
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::bookkeeping::{AgentOutcome, Bookkeeper, BookkeeperConfig};
+use crate::common::{WakeConfig, format_duration};
+use crate::ipc::{IpcRequest, IpcServer, socket_path};
+use crate::platform::{self, WakeGuard};
+use crate::state::{ClosedSessionTracker, GuardConfig, GuardState, LidAction, SoundKind, StopReason};
+use crate::NetProbeGuard;
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub wake: WakeConfig,
+    pub guard: GuardConfig,
+    pub bookkeeping: BookkeeperConfig,
+    pub min_battery: u8,
+    pub max_temp: f32,
+    pub no_beep: bool,
+    pub no_pause_media: bool,
+    pub no_suspend: bool,
+    pub ping_host: String,
+    pub ping_interval: u64,
+}
+
+pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = Arc::clone(&stop_flag);
+        let _ = ctrlc::set_handler(move || {
+            stop_flag.store(true, Ordering::SeqCst);
+        });
+    }
+
+    let sock_path = socket_path();
+    let server = match IpcServer::bind(sock_path.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[agentleman-daemon] {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!(
+        "[agentleman-daemon] listening on {} (idle-grace {}s, agent-ttl {}s)",
+        sock_path.display(),
+        cfg.bookkeeping.idle_grace.as_secs(),
+        cfg.bookkeeping.agent_ttl.as_secs()
+    );
+
+    let started = Instant::now();
+    let mut bookkeeper = Bookkeeper::new(cfg.bookkeeping);
+    let mut guard: Option<WakeGuard> = None;
+    let mut guard_state = GuardState::new(cfg.guard, platform::read_lid_closed());
+    let mut net_probe: Option<NetProbeGuard> = None;
+    let mut active_session: Option<ClosedSessionTracker> = None;
+    let mut session_counter: u32 = 0;
+    let mut manual_holders: usize = 0;
+    let mut last_sensor_check = Instant::now() - Duration::from_secs(10);
+    let mut last_tick = Instant::now();
+
+    let disarm = |guard: &mut Option<WakeGuard>,
+                  net_probe: &mut Option<NetProbeGuard>,
+                  active_session: &mut Option<ClosedSessionTracker>,
+                  started: Instant,
+                  ping_host: &str| {
+        if let Some(sess) = active_session.take() {
+            let net_snap = net_probe.take().map(NetProbeGuard::finish);
+            let end_reading = platform::read_sensors();
+            let summary = sess.finish(started.elapsed(), &end_reading);
+            log_closed_session(&summary, net_snap.as_ref().map(|(_, t)| t), ping_host);
+        } else {
+            drop(net_probe.take());
+        }
+        if let Some(g) = guard.take() {
+            g.release();
+        }
+    };
+
+    let sync_guard = |bookkeeper: &Bookkeeper,
+                      manual_holders: usize,
+                      guard: &mut Option<WakeGuard>,
+                      guard_state: &mut GuardState,
+                      net_probe: &mut Option<NetProbeGuard>,
+                      active_session: &mut Option<ClosedSessionTracker>,
+                      session_counter: &mut u32,
+                      last_sensor_check: &mut Instant| {
+        let lid_closed = platform::read_lid_closed();
+        let want = bookkeeper.should_hold_guard(lid_closed.unwrap_or(false), manual_holders);
+
+        if want && guard.is_none() {
+            match WakeGuard::acquire(
+                cfg.wake,
+                "agentleman daemon keeping laptop awake while AI agents run",
+            ) {
+                Ok((mut g, prot)) => {
+                    *guard_state = GuardState::new(cfg.guard, lid_closed);
+                    if guard_state.is_closed_lid_engaged() {
+                        let closed_prot = g.engage_closed_lid();
+                        if cfg.ping_interval > 0 && net_probe.is_none() {
+                            *net_probe = Some(NetProbeGuard::start(
+                                cfg.ping_host.clone(),
+                                Duration::from_secs(cfg.ping_interval),
+                            ));
+                        }
+                        *session_counter += 1;
+                        let snap = platform::read_sensors();
+                        let mut sess = ClosedSessionTracker::new(
+                            *session_counter,
+                            started.elapsed(),
+                            &snap,
+                        );
+                        sess.warnings.extend(closed_prot.warnings);
+                        *active_session = Some(sess);
+                    }
+                    *last_sensor_check = Instant::now() - Duration::from_secs(10);
+                    eprintln!(
+                        "[agentleman-daemon] armed ({}, {} active)",
+                        prot,
+                        bookkeeper.active_count()
+                    );
+                    *guard = Some(g);
+                }
+                Err(e) => {
+                    eprintln!("[agentleman-daemon] failed to acquire wake guard: {e}");
+                }
+            }
+        } else if !want && guard.is_some() {
+            disarm(guard, net_probe, active_session, started, &cfg.ping_host);
+            eprintln!("[agentleman-daemon] disarmed");
+        }
+    };
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let wait_dur = if guard.is_some() {
+            if guard_state.is_closed_lid_engaged() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(250)
+            }
+        } else if bookkeeper.is_safety_tripped() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
+
+        match server.rx.recv_timeout(wait_dur) {
+            Ok(req) => {
+                // Drain this request and any queued requests immediately
+                let mut pending = vec![req];
+                while let Ok(more) = server.rx.try_recv() {
+                    pending.push(more);
+                }
+
+                for req in pending {
+                    let now = started.elapsed();
+                    match req {
+                        IpcRequest::Start {
+                            id,
+                            label,
+                            source,
+                            pid,
+                            reply,
+                        } => {
+                            let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                            let eff = bookkeeper.on_start(
+                                now,
+                                id.clone(),
+                                label.clone(),
+                                source.clone(),
+                                pid,
+                                lid_closed,
+                            );
+                            let _ = reply.send(
+                                json!({
+                                    "ok": true,
+                                    "active": eff.active_count,
+                                    "is_new": eff.is_new,
+                                })
+                                .to_string(),
+                            );
+                            if eff.is_new {
+                                eprintln!(
+                                    "[agentleman-daemon] start  [{source}] {label} ({id}) -> {} active",
+                                    eff.active_count
+                                );
+                            }
+                            if eff.canceled_idle_countdown {
+                                eprintln!(
+                                    "[agentleman-daemon] idle suspend countdown canceled by new agent"
+                                );
+                            }
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                        IpcRequest::Stop {
+                            id,
+                            label,
+                            source,
+                            outcome,
+                            reply,
+                        } => {
+                            let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                            let eff = bookkeeper.on_stop(
+                                now,
+                                &id,
+                                &label,
+                                &source,
+                                outcome,
+                                lid_closed,
+                            );
+                            let _ = reply.send(
+                                json!({
+                                    "ok": true,
+                                    "active": eff.remaining_active,
+                                    "was_tracked": eff.was_tracked,
+                                })
+                                .to_string(),
+                            );
+
+                            let dur_txt = eff
+                                .duration
+                                .map(|d| format!(" ({})", format_duration(d)))
+                                .unwrap_or_default();
+                            eprintln!(
+                                "[agentleman-daemon] stop   [{source}] {label} ({id}) {}{dur_txt} -> {} active",
+                                outcome.as_str(),
+                                eff.remaining_active
+                            );
+
+                            if !cfg.no_beep {
+                                if let Some(sound) = eff.sound {
+                                    let force_unmute = lid_closed;
+                                    thread::spawn(move || {
+                                        platform::play_sound_ex(sound, force_unmute);
+                                    });
+                                }
+                            }
+
+                            if lid_closed && outcome != AgentOutcome::Canceled {
+                                if eff.started_idle_countdown {
+                                    let grace_s = cfg.bookkeeping.idle_grace.as_secs();
+                                    let body = format!(
+                                        "{label} finished{dur_txt}. Suspending in {grace_s}s if no new agent starts."
+                                    );
+                                    platform::notify("agentleman: all agents finished", &body, false);
+                                } else {
+                                    let rem = eff.remaining_active;
+                                    let body = if rem > 0 {
+                                        format!("{label} ({}) {dur_txt} - {rem} still running.", outcome.as_str())
+                                    } else {
+                                        format!("{label} ({}) {dur_txt}.", outcome.as_str())
+                                    };
+                                    platform::notify("agentleman: agent finished", &body, false);
+                                }
+                            }
+
+                            if eff.started_idle_countdown {
+                                eprintln!(
+                                    "[agentleman-daemon] all agents finished while lid is closed; suspending in {}s",
+                                    cfg.bookkeeping.idle_grace.as_secs()
+                                );
+                            }
+
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                        IpcRequest::Clear { reply } => {
+                            let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                            let (cleared, _) = bookkeeper.on_clear(lid_closed);
+                            let _ = reply.send(json!({"ok": true, "cleared": cleared}).to_string());
+                            eprintln!("[agentleman-daemon] cleared {cleared} active agent(s)");
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                        IpcRequest::Status { reply } => {
+                            let lid_closed = platform::read_lid_closed();
+                            let active_json: Vec<_> = bookkeeper
+                                .active_agents()
+                                .into_iter()
+                                .map(|a| {
+                                    json!({
+                                        "id": a.id,
+                                        "label": a.label,
+                                        "source": a.source,
+                                        "pid": a.pid,
+                                        "elapsed_secs": now.saturating_sub(a.started_at).as_secs(),
+                                        "last_seen_ago_secs": now.saturating_sub(a.last_seen).as_secs(),
+                                    })
+                                })
+                                .collect();
+                            let recent_json: Vec<_> = bookkeeper
+                                .recent_finished()
+                                .into_iter()
+                                .map(|f| {
+                                    json!({
+                                        "id": f.id,
+                                        "label": f.label,
+                                        "source": f.source,
+                                        "outcome": f.outcome.as_str(),
+                                        "duration_secs": f.duration.map(|d| d.as_secs()),
+                                        "ago_secs": now.saturating_sub(f.finished_at).as_secs(),
+                                    })
+                                })
+                                .collect();
+                            let status = json!({
+                                "ok": true,
+                                "armed": guard.is_some(),
+                                "closed_lid_engaged": guard.is_some() && guard_state.is_closed_lid_engaged(),
+                                "lid_closed": lid_closed,
+                                "manual_holders": manual_holders,
+                                "safety_tripped": bookkeeper.is_safety_tripped(),
+                                "idle_remaining_secs": bookkeeper.idle_remaining(now).map(|d| d.as_secs()),
+                                "idle_grace_secs": cfg.bookkeeping.idle_grace.as_secs(),
+                                "active": active_json,
+                                "recent": recent_json,
+                            });
+                            let _ = reply.send(status.to_string());
+                        }
+                        IpcRequest::ManualHoldAcquired { pid, reply } => {
+                            manual_holders += 1;
+                            let _ = reply.send(json!({"ok": true}).to_string());
+                            eprintln!(
+                                "[agentleman-daemon] manual hold acquired (pid={pid:?}, holders={manual_holders})"
+                            );
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                        IpcRequest::ManualHoldReleased { pid } => {
+                            manual_holders = manual_holders.saturating_sub(1);
+                            eprintln!(
+                                "[agentleman-daemon] manual hold released (pid={pid:?}, holders={manual_holders})"
+                            );
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = started.elapsed();
+
+        // If previously safety-tripped, clear lockout once the lid opens
+        if bookkeeper.is_safety_tripped() && platform::read_lid_closed() == Some(false) {
+            bookkeeper.on_lid_opened();
+            eprintln!("[agentleman-daemon] lid opened after safety trip; lockout cleared");
+            sync_guard(
+                &bookkeeper,
+                manual_holders,
+                &mut guard,
+                &mut guard_state,
+                &mut net_probe,
+                &mut active_session,
+                &mut session_counter,
+                &mut last_sensor_check,
+            );
+        }
+
+        // Lid transition & sensor guards while armed
+        if let Some(ref mut g) = guard {
+            let current_lid = platform::read_lid_closed();
+            match guard_state.on_lid_reading(current_lid) {
+                LidAction::EnteredClosed { lock_screen } => {
+                    eprintln!(
+                        "[agentleman-daemon] lid closed ({} active agent(s))",
+                        bookkeeper.active_count()
+                    );
+                    let pause_media = !cfg.no_pause_media;
+                    let play_chime = !cfg.no_beep;
+                    if pause_media || play_chime {
+                        thread::spawn(move || {
+                            platform::on_lid_close_audio(pause_media, play_chime);
+                        });
+                    }
+                    let closed_prot = g.engage_closed_lid();
+                    if cfg.ping_interval > 0 && net_probe.is_none() {
+                        net_probe = Some(NetProbeGuard::start(
+                            cfg.ping_host.clone(),
+                            Duration::from_secs(cfg.ping_interval),
+                        ));
+                    }
+                    let lock_res = if lock_screen {
+                        Some(platform::lock_screen())
+                    } else {
+                        None
+                    };
+                    session_counter += 1;
+                    let snap = platform::read_sensors();
+                    let mut sess = ClosedSessionTracker::new(session_counter, now, &snap);
+                    if let Some(Err(e)) = lock_res {
+                        sess.warnings.push(format!("screen lock failed: {e}"));
+                    }
+                    sess.warnings.extend(closed_prot.warnings);
+                    active_session = Some(sess);
+                }
+                LidAction::EnteredOpen { wake_prompt } => {
+                    eprintln!("[agentleman-daemon] lid opened");
+                    g.disengage_closed_lid();
+                    let net_snap = net_probe.take().map(NetProbeGuard::finish);
+                    if wake_prompt {
+                        thread::spawn(|| {
+                            let _ = platform::wake_unlock_prompt();
+                        });
+                    }
+                    let end_reading = platform::read_sensors();
+                    if let Some(sess) = active_session.take() {
+                        let summary = sess.finish(now, &end_reading);
+                        log_closed_session(&summary, net_snap.as_ref().map(|(_, t)| t), &cfg.ping_host);
+                    }
+                    if bookkeeper.on_lid_opened() {
+                        // Drop wake guard immediately if no agents remain
+                        sync_guard(
+                            &bookkeeper,
+                            manual_holders,
+                            &mut guard,
+                            &mut guard_state,
+                            &mut net_probe,
+                            &mut active_session,
+                            &mut session_counter,
+                            &mut last_sensor_check,
+                        );
+                        continue;
+                    }
+                }
+                LidAction::None => {}
+            }
+
+            let lid_closed = guard_state.is_closed_lid_engaged();
+            let sensor_interval = if lid_closed {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(2)
+            };
+
+            if last_sensor_check.elapsed() >= sensor_interval {
+                let mut reading = platform::read_sensors_ex(!lid_closed);
+                if lid_closed && reading.power_profile.is_none() && cfg.wake.power_saver {
+                    reading.power_profile = Some("power-saver".to_string());
+                }
+                last_sensor_check = Instant::now();
+
+                if let Some(ref mut sess) = active_session {
+                    sess.record_sample(&reading);
+                }
+
+                let eval = guard_state.on_sensor_sample(now, &reading);
+                if let Some(reason) = eval.stop {
+                    bookkeeper.on_safety_trip();
+                    disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+                    handle_safety_trip(&cfg, &reason);
+                    continue;
+                }
+
+                if lid_closed {
+                    let net_down = net_probe
+                        .as_ref()
+                        .map(NetProbeGuard::is_down)
+                        .unwrap_or(false);
+                    let low_batt_warn = cfg.min_battery > 0
+                        && reading.is_discharging()
+                        && reading
+                            .battery_pct
+                            .is_some_and(|pct| pct <= cfg.min_battery.saturating_add(10));
+                    if let Some(ref mut g) = guard {
+                        g.update_side_led(net_down, eval.overheat_warning, low_batt_warn);
+                    }
+                }
+            }
+        }
+
+        // Periodic bookkeeping tick (TTL/PID pruning + idle-grace suspend)
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            last_tick = Instant::now();
+            let lid_closed_now = platform::read_lid_closed().unwrap_or(false);
+            let tick = bookkeeper.tick(now, lid_closed_now, platform::is_pid_alive);
+            for stale in &tick.pruned {
+                eprintln!(
+                    "[agentleman-daemon] pruned stale agent [{}] {} ({})",
+                    stale.source, stale.label, stale.id
+                );
+            }
+            if tick.started_idle_countdown {
+                eprintln!(
+                    "[agentleman-daemon] last agent expired while lid closed; suspending in {}s",
+                    cfg.bookkeeping.idle_grace.as_secs()
+                );
+            }
+            if tick.suspend_idle {
+                eprintln!("[agentleman-daemon] idle grace elapsed with lid closed; releasing guards and suspending");
+                disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+                if !cfg.no_suspend && platform::read_lid_closed().unwrap_or(false) {
+                    platform::notify(
+                        "agentleman: suspending",
+                        "All agents finished and idle grace elapsed.",
+                        false,
+                    );
+                    if !cfg.no_beep {
+                        platform::play_sound_ex(SoundKind::Sleep, true);
+                    }
+                    if let Err(e) = platform::suspend_system() {
+                        eprintln!("[agentleman-daemon] suspend failed: {e}");
+                    }
+                }
+            } else if tick.should_release_guard_now {
+                sync_guard(
+                    &bookkeeper,
+                    manual_holders,
+                    &mut guard,
+                    &mut guard_state,
+                    &mut net_probe,
+                    &mut active_session,
+                    &mut session_counter,
+                    &mut last_sensor_check,
+                );
+            }
+        }
+    }
+
+    disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+    eprintln!("[agentleman-daemon] stopped cleanly.");
+    ExitCode::SUCCESS
+}
+
+fn handle_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {
+    match reason {
+        StopReason::Overheat(temp) => {
+            let body = format!(
+                "CPU reached {temp:.1} °C (limit {:.0} °C). Guards released for safety.",
+                cfg.max_temp
+            );
+            eprintln!("[agentleman-daemon] THERMAL GUARD TRIPPED! {body}");
+            platform::notify("agentleman: thermal guard!", &body, true);
+        }
+        StopReason::LowBattery(pct) => {
+            let body = format!(
+                "Battery dropped to {pct}% (limit {}%). Guards released for safety.",
+                cfg.min_battery
+            );
+            eprintln!("[agentleman-daemon] BATTERY GUARD TRIPPED! {body}");
+            platform::notify("agentleman: battery guard!", &body, true);
+        }
+        _ => return,
+    }
+    if !cfg.no_suspend {
+        if !cfg.no_beep {
+            platform::play_sound_ex(SoundKind::UrgentSleep, true);
+        }
+        if let Err(e) = platform::suspend_system() {
+            eprintln!("[agentleman-daemon] suspend failed: {e}");
+        }
+    }
+}
+
+fn log_closed_session(
+    summary: &crate::state::ClosedSessionSummary,
+    net: Option<&crate::state::NetTracker>,
+    ping_host: &str,
+) {
+    let mut parts = vec![format!(
+        "closed #{} ({})",
+        summary.index,
+        format_duration(summary.duration)
+    )];
+    if let Some(tracker) = net {
+        if let Some(net_s) = tracker.format_summary(ping_host) {
+            parts.push(net_s);
+        }
+    }
+    if let Some(pow) = summary.format_power_line() {
+        parts.push(pow);
+    }
+    eprintln!("[agentleman-daemon] {}", parts.join(" | "));
+}

@@ -219,9 +219,30 @@ pub fn on_lid_close_audio(_pause_media: bool, play_chime: bool) {
     }
 }
 
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn play_sound(kind: SoundKind) {
+    play_sound_ex(kind, true);
+}
+
+pub fn play_sound_ex(kind: SoundKind, _force_unmute: bool) {
     let (sound, count) = match kind {
         SoundKind::LidClose => ("/System/Library/Sounds/Glass.aiff", 1),
+        SoundKind::AgentDone => ("/System/Library/Sounds/Pop.aiff", 1),
+        SoundKind::AllAgentsDone => ("/System/Library/Sounds/Hero.aiff", 1),
+        SoundKind::AgentError => ("/System/Library/Sounds/Basso.aiff", 1),
         SoundKind::Sleep => ("/System/Library/Sounds/Ping.aiff", 2),
         SoundKind::UrgentSleep => ("/System/Library/Sounds/Ping.aiff", 3),
     };

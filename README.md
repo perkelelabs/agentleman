@@ -18,7 +18,8 @@ While the lid is **open**, `agentleman` stays quietly armed (only holding sleep/
   - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while the lid is closed without root (via `systemd-logind` `SetBrightness`) and restores it when the lid opens or on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
   - **ThinkPad dual-color USB-C side LED:** when `acpi_call` (`/proc/acpi/call`) is writable (or passwordless `sudo -n blinkpad` is configured), pulses the side LED in **white** (`EC LED 2`) in exact lockstep with the lid heartbeat (`--side-led white|auto|orange|amber|cycle|off`).
   - **Closed-lid network instrumentation:** pings a target host (default `1.1.1.1` every `30s`) while the lid is closed, tracks RTT (min/avg/max), packet loss, longest outage streak, and outgoing interface handoffs (e.g. `wlp0s20f3 -> wwan0`), and prints a clean divider-separated summary with battery/watts/peak-temp stats when the lid reopens.
-  - **Audible feedback & media fade-out:** when you close the lid, smoothly fades out and pauses any playing MPRIS media (Spotify, browsers, etc., leaving it paused when you reopen the lid), then plays a quiet warm rising-fifth chime (`C5 -> G5`) even if muted (restoring your exact volume/mute state afterward). Also plays a gentle descending chime before normal suspend and three alert beeps before thermal/battery safety suspend (disable with `--no-beep` / `--no-pause-media`).
+  - **Agent start/stop bookkeeping & automatic daemon (`agentleman install`):** runs as a lightweight `systemd --user` service (`agentleman daemon`) integrated with Antigravity CLI (`~/.gemini/config/hooks.json`) and Claude Code (`~/.claude/settings.json`) lifecycle hooks (plus manual `agentleman start` / `agentleman stop`). Automatically holds closed-lid wake protection whenever one or more agents are running, plays a pleasant chime whenever an agent stops (quietly unmuting if the lid is closed, respecting mute when the lid is open), plays a warm triad chime when the last agent finishes, and suspends automatically after a 30s grace window if the lid is still closed. Manual `agentleman` sessions seamlessly yield/resume ownership alongside the daemon.
+  - **Audible feedback & media fade-out:** when you close the lid, smoothly fades out and pauses any playing MPRIS media (Spotify, browsers, etc., leaving it paused when you reopen the lid), then plays a quiet warm rising-fifth chime (`C5 -> G5`) even if muted (restoring your exact volume/mute state afterward). Also plays a bright rising-fourth chime (`E5 -> A5`) when an agent stops, a warm rising triad (`C5 -> E5 -> G5`) when all agents finish, a gentle descending chime before normal suspend, and three alert beeps before thermal/battery safety suspend (disable with `--no-beep` / `--no-pause-media`).
   - **Thermal guard:** releases inhibitors, plays audible warning beeps, and suspends the laptop if CPU temperature stays at or above the threshold while the lid is closed (default `85 °C` for `15s`).
   - **Battery guard:** releases inhibitors, plays audible warning beeps, and suspends if the battery discharges to or below the threshold while the lid is closed (default `5%`).
   - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, it plays two gentle beeps and suspends automatically.
@@ -28,12 +29,20 @@ While the lid is **open**, `agentleman` stays quietly armed (only holding sleep/
 ## Usage
 
 ```bash
-agentleman                     # stay awake until Ctrl+C
+agentleman install             # enable systemd user daemon + agy/Claude lifecycle hooks
+agentleman agents              # show active and recently finished agents
+agentleman sound agent-done    # audition the agent stop chime (or all-done / lid-close)
+agentleman start job1 -l build # manually register a running task with the daemon
+agentleman stop job1           # manually mark a task finished and play the stop chime
+agentleman clear               # clear any stuck active entries
+agentleman uninstall           # remove systemd user daemon and lifecycle hooks
+
+agentleman                     # stay awake manually until Ctrl+C (yields daemon cleanly)
 agentleman --test              # close/open lid test with full telemetry report
 agentleman --for 2h            # stay awake for 2 hours, then suspend if lid is closed
 agentleman -- claude           # stay awake while an agent or command runs
-agentleman --status            # show current sensors (temp, battery, lid, display, profile)
-agentleman --help              # show all flags
+agentleman --status            # show current sensors plus daemon and agent bookkeeping
+agentleman --help              # show all flags and subcommands
 ```
 
 ### Options

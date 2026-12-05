@@ -248,12 +248,21 @@ pub enum SoundKind {
     Sleep,
     /// Three sharper alert beeps before thermal/battery safety suspend
     UrgentSleep,
+    /// Pleasant bright rising fourth chime (E5 -> A5) when an agent stops
+    AgentDone,
+    /// Warm resolved rising major triad (C5 -> E5 -> G5) when the last active agent finishes
+    AllAgentsDone,
+    /// Soft polite descending fourth chime (A5 -> E5) when an agent stops with an error
+    AgentError,
 }
 
 /// Generates a clean mono 16-bit signed little-endian PCM buffer for audio feedback.
 /// - `LidClose`: warm overlapping rising-fifth bell chime (C5 -> G5)
 /// - `Sleep`: gentle descending-fifth bell chime (G5 -> C5)
 /// - `UrgentSleep`: three crisp warning beeps for thermal/battery safety trips
+/// - `AgentDone`: pleasant rising-fourth bell chime (E5 -> A5) when an agent stops
+/// - `AllAgentsDone`: warm rising major-triad chime (C5 -> E5 -> G5) when all agents finish
+/// - `AgentError`: polite descending-fourth chime (A5 -> E5) when an agent stops with an error
 pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
     match kind {
         SoundKind::LidClose => {
@@ -290,6 +299,40 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
                     (0.0, 80),
                     (660.0, 200),
                     (0.0, 40),
+                ],
+            )
+        }
+        SoundKind::AgentDone => {
+            // Crisp, warm rising fourth (E5 = 659.25 Hz -> A5 = 880.00 Hz)
+            synthesize_chime(
+                sample_rate,
+                480,
+                &[
+                    (20, 659.25, 230, 0.36),
+                    (120, 880.00, 320, 0.42),
+                ],
+            )
+        }
+        SoundKind::AllAgentsDone => {
+            // Warm resolved major triad (C5 -> E5 -> G5), softly blooming and ringing out
+            synthesize_chime(
+                sample_rate,
+                680,
+                &[
+                    (20, 523.25, 280, 0.34),
+                    (125, 659.25, 300, 0.36),
+                    (230, 783.99, 420, 0.44),
+                ],
+            )
+        }
+        SoundKind::AgentError => {
+            // Gentle, polite descending fourth (A5 = 880.00 Hz -> E5 = 659.25 Hz)
+            synthesize_chime(
+                sample_rate,
+                500,
+                &[
+                    (20, 880.00, 220, 0.35),
+                    (145, 659.25, 320, 0.38),
                 ],
             )
         }
@@ -1323,7 +1366,14 @@ mod tests {
 
     #[test]
     fn sound_pcm_generates_valid_non_silent_audio_for_all_kinds() {
-        for kind in [SoundKind::LidClose, SoundKind::Sleep, SoundKind::UrgentSleep] {
+        for kind in [
+            SoundKind::LidClose,
+            SoundKind::Sleep,
+            SoundKind::UrgentSleep,
+            SoundKind::AgentDone,
+            SoundKind::AllAgentsDone,
+            SoundKind::AgentError,
+        ] {
             let pcm = generate_sound_pcm(44_100, kind);
             assert_eq!(pcm.len() % 2, 0);
             assert!(pcm.len() > 20_000);

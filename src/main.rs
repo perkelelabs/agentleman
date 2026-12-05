@@ -1,17 +1,29 @@
+mod bookkeeping;
 mod common;
+mod daemon;
+mod ipc;
 mod platform;
 mod state;
 
-use std::io::{self, IsTerminal, Write};
-use std::process::{Command, ExitCode};
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
+use bookkeeping::{
+    AgentOutcome, BookkeeperConfig, HookAction, HookEvent, hook_stdout_response,
+    merge_agy_hooks_json, merge_claude_settings_json, parse_hook_payload, remove_agy_hooks_json,
+    remove_claude_settings_json, render_systemd_unit,
+};
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
+use daemon::DaemonConfig;
 use platform::WakeGuard;
 use state::{
     ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction,
@@ -77,6 +89,7 @@ fn format_live_status(
     reading: &SensorReading,
     net_short: Option<&str>,
     overheat_warning: bool,
+    active_agents: Option<usize>,
 ) -> String {
     let elapsed_str = format_duration(elapsed);
     let timer = match max_duration {
@@ -96,6 +109,13 @@ fn format_live_status(
     };
 
     let mut cols = Vec::new();
+
+    if let Some(n) = active_agents {
+        if n > 0 {
+            let word = if n == 1 { "agent" } else { "agents" };
+            cols.push(style.cyan(&format!("{n} {word}")));
+        }
+    }
 
     if let Some(t) = reading.temp_c {
         let s = format!("{t:.1}°C");
@@ -179,14 +199,14 @@ fn print_closed_session_block(
     println!("{}", style.divider());
 }
 
-struct NetProbeGuard {
+pub(crate) struct NetProbeGuard {
     started: Instant,
     stop: Arc<(Mutex<bool>, Condvar)>,
     tracker: Arc<Mutex<NetTracker>>,
 }
 
 impl NetProbeGuard {
-    fn start(host: String, interval: Duration) -> Self {
+    pub(crate) fn start(host: String, interval: Duration) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let tracker = Arc::new(Mutex::new(NetTracker::default()));
         let stop_bg = Arc::clone(&stop);
@@ -228,14 +248,14 @@ impl NetProbeGuard {
         self.tracker.lock().ok()?.format_short()
     }
 
-    fn is_down(&self) -> bool {
+    pub(crate) fn is_down(&self) -> bool {
         self.tracker
             .lock()
             .map(|t| t.is_latest_down())
             .unwrap_or(false)
     }
 
-    fn finish(self) -> (Duration, NetTracker) {
+    pub(crate) fn finish(self) -> (Duration, NetTracker) {
         self.signal_stop();
         let elapsed = self.started.elapsed();
         let snapshot = self
@@ -319,13 +339,177 @@ impl From<CliSideLedMode> for SideLedMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliOutcome {
+    Done,
+    Error,
+    Canceled,
+}
+
+impl From<CliOutcome> for AgentOutcome {
+    fn from(o: CliOutcome) -> Self {
+        match o {
+            CliOutcome::Done => AgentOutcome::Done,
+            CliOutcome::Error => AgentOutcome::Error,
+            CliOutcome::Canceled => AgentOutcome::Canceled,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliHookEvent {
+    Start,
+    Stop,
+}
+
+impl From<CliHookEvent> for HookEvent {
+    fn from(e: CliHookEvent) -> Self {
+        match e {
+            CliHookEvent::Start => HookEvent::Start,
+            CliHookEvent::Stop => HookEvent::Stop,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliSoundKind {
+    LidClose,
+    Sleep,
+    UrgentSleep,
+    AgentDone,
+    AllDone,
+    AgentError,
+}
+
+impl From<CliSoundKind> for SoundKind {
+    fn from(k: CliSoundKind) -> Self {
+        match k {
+            CliSoundKind::LidClose => SoundKind::LidClose,
+            CliSoundKind::Sleep => SoundKind::Sleep,
+            CliSoundKind::UrgentSleep => SoundKind::UrgentSleep,
+            CliSoundKind::AgentDone => SoundKind::AgentDone,
+            CliSoundKind::AllDone => SoundKind::AllAgentsDone,
+            CliSoundKind::AgentError => SoundKind::AgentError,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum SubCmd {
+    /// Run background daemon tracking agent start/stop bookkeeping and automatic wake protection
+    Daemon {
+        /// Seconds to wait after the last agent stops while lid is closed before suspending
+        #[arg(long, default_value_t = 30)]
+        idle_grace: u64,
+
+        /// Seconds before an unrefreshed active agent entry is pruned as stale (0 = disabled)
+        #[arg(long, default_value_t = 3600)]
+        agent_ttl: u64,
+    },
+
+    /// Register an active agent/task with the running daemon
+    Start {
+        /// Unique identifier for this agent or task
+        id: String,
+
+        /// Short human-readable label (defaults to ID)
+        #[arg(short, long)]
+        label: Option<String>,
+
+        /// Source name (e.g. agy, claude, cli)
+        #[arg(long, default_value = "cli")]
+        source: String,
+
+        /// Optional process ID to watch for automatic cleanup if the process exits
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+
+    /// Mark an active agent/task as stopped and play completion chime
+    Stop {
+        /// Unique identifier for this agent or task
+        id: String,
+
+        /// Short human-readable label (defaults to ID)
+        #[arg(short, long)]
+        label: Option<String>,
+
+        /// Source name (e.g. agy, claude, cli)
+        #[arg(long, default_value = "cli")]
+        source: String,
+
+        /// Completion outcome (canceled stays silent; error plays soft error chime)
+        #[arg(long, value_enum, default_value_t = CliOutcome::Done)]
+        outcome: CliOutcome,
+    },
+
+    /// Lifecycle hook adapter reading agent JSON from stdin (Antigravity CLI / Claude Code)
+    Hook {
+        /// Lifecycle event to report
+        #[arg(value_enum)]
+        event: CliHookEvent,
+
+        /// Hook source identifier (agy, claude, or auto)
+        #[arg(long, default_value = "auto")]
+        source: String,
+    },
+
+    /// Show active and recently finished agents tracked by the daemon
+    Agents,
+
+    /// Clear any stuck active agent entries from daemon bookkeeping
+    Clear,
+
+    /// Play one of agentleman's synthesized audio chimes
+    Sound {
+        /// Which chime to play
+        #[arg(value_enum)]
+        kind: CliSoundKind,
+
+        /// Temporarily unmute at quiet volume even if the audio sink is muted
+        #[arg(long)]
+        force_unmute: bool,
+    },
+
+    /// Install systemd user daemon service and agent lifecycle hooks (agy / Claude Code)
+    Install {
+        /// Skip installing/starting the systemd user service
+        #[arg(long)]
+        no_service: bool,
+
+        /// Skip configuring agent lifecycle hooks
+        #[arg(long)]
+        no_hooks: bool,
+
+        /// Explicit path to the agentleman binary (defaults to current executable)
+        #[arg(long)]
+        binary: Option<String>,
+    },
+
+    /// Remove systemd user daemon service and agent lifecycle hooks
+    Uninstall {
+        /// Skip removing the systemd user service
+        #[arg(long)]
+        no_service: bool,
+
+        /// Skip removing agent lifecycle hooks
+        #[arg(long)]
+        no_hooks: bool,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "agentleman",
     version,
+    subcommand_negates_reqs = false,
+    args_conflicts_with_subcommands = false,
     about = "Keep your laptop awake with the lid closed for background agents, with thermal, battery, and lock-screen guards."
 )]
 struct Cli {
+    #[command(subcommand)]
+    subcommand: Option<SubCmd>,
+
     /// Maximum CPU temperature in Celsius before releasing guards and suspending (0 = disabled)
     #[arg(long, default_value_t = 85.0)]
     max_temp: f32,
@@ -447,6 +631,10 @@ impl Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    if let Some(ref sub) = cli.subcommand {
+        return dispatch_subcommand(&cli, sub);
+    }
+
     if cli.status {
         print_status();
         return ExitCode::SUCCESS;
@@ -455,6 +643,8 @@ fn main() -> ExitCode {
     if cli.test {
         return run_lid_test(&cli);
     }
+
+    let _manual_hold = ipc::ManualHoldGuard::try_acquire();
 
     let max_duration = match cli.duration.as_deref() {
         Some(raw) => match parse_duration(raw) {
@@ -782,6 +972,9 @@ fn main() -> ExitCode {
 
             if show_live {
                 let net_short = net_probe.as_ref().and_then(NetProbeGuard::latest_short);
+                let active_agents = ipc::query_status(Duration::from_millis(80))
+                    .ok()
+                    .and_then(|v| v.get("active").and_then(|a| a.as_array()).map(Vec::len));
                 let line = format_live_status(
                     style,
                     elapsed,
@@ -790,6 +983,7 @@ fn main() -> ExitCode {
                     &reading,
                     net_short.as_deref(),
                     eval.overheat_warning,
+                    active_agents,
                 );
                 print!("\r\x1b[2K{line}");
                 let _ = io::stdout().flush();
@@ -985,9 +1179,22 @@ fn print_status() {
     if let Some(ref iface) = reading.net_iface {
         println!("  {}  {iface}", style.dim("network"));
     }
+
+    if let Ok(st) = ipc::query_status(Duration::from_millis(200)) {
+        println!("{}", style.divider());
+        print_daemon_summary(style, &st, true);
+    } else {
+        println!("{}", style.divider());
+        println!(
+            "  {}  {}",
+            style.dim("daemon "),
+            style.dim("not running (start with `agentleman install` or `agentleman daemon`)")
+        );
+    }
 }
 
 fn run_lid_test(cli: &Cli) -> ExitCode {
+    let _manual_hold = ipc::ManualHoldGuard::try_acquire();
     let stop_flag = Arc::new(AtomicBool::new(false));
     {
         let stop_flag = Arc::clone(&stop_flag);
@@ -1252,5 +1459,566 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
+    match sub {
+        SubCmd::Daemon {
+            idle_grace,
+            agent_ttl,
+        } => {
+            let cfg = DaemonConfig {
+                wake: cli.wake_config(),
+                guard: cli.guard_config(None),
+                bookkeeping: BookkeeperConfig {
+                    idle_grace: Duration::from_secs(*idle_grace),
+                    agent_ttl: Duration::from_secs(*agent_ttl),
+                    auto_suspend_when_idle: !cli.no_suspend,
+                    max_recent: 20,
+                },
+                min_battery: cli.min_battery,
+                max_temp: cli.max_temp,
+                no_beep: cli.no_beep,
+                no_pause_media: cli.no_pause_media,
+                no_suspend: cli.no_suspend,
+                ping_host: cli.ping_host.clone(),
+                ping_interval: cli.ping_interval,
+            };
+            daemon::run_daemon(cfg)
+        }
+        SubCmd::Start {
+            id,
+            label,
+            source,
+            pid,
+        } => {
+            let lbl = label.as_deref().unwrap_or(id.as_str());
+            match ipc::send_start(id, lbl, source, *pid, Duration::from_millis(500)) {
+                Ok(resp) => {
+                    if !cli.quiet {
+                        let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
+                        println!("agentleman: started '{lbl}' ({id}) - {active} active");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if !cli.quiet {
+                        eprintln!("agentleman start: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Stop {
+            id,
+            label,
+            source,
+            outcome,
+        } => {
+            let lbl = label.as_deref().unwrap_or(id.as_str());
+            let out = AgentOutcome::from(*outcome);
+            match ipc::send_stop(id, lbl, source, out, Duration::from_millis(500)) {
+                Ok(resp) => {
+                    if !cli.quiet {
+                        let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
+                        println!(
+                            "agentleman: stopped '{lbl}' ({id}, {}) - {active} active",
+                            out.as_str()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    // Fallback: still play the stop chime even if the daemon is not running
+                    if !cli.no_beep && out != AgentOutcome::Canceled {
+                        let sound = if out == AgentOutcome::Error {
+                            SoundKind::AgentError
+                        } else {
+                            SoundKind::AgentDone
+                        };
+                        let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                        platform::play_sound_ex(sound, lid_closed);
+                    }
+                    if !cli.quiet {
+                        eprintln!("agentleman stop: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Hook { event, source } => run_hook(cli, HookEvent::from(*event), source),
+        SubCmd::Agents => print_agents(),
+        SubCmd::Clear => match ipc::send_clear(Duration::from_millis(500)) {
+            Ok(resp) => {
+                let n = resp.get("cleared").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!("agentleman: cleared {n} active agent(s).");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("agentleman clear: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::Sound { kind, force_unmute } => {
+            platform::play_sound_ex(SoundKind::from(*kind), *force_unmute);
+            ExitCode::SUCCESS
+        }
+        SubCmd::Install {
+            no_service,
+            no_hooks,
+            binary,
+        } => run_install(!no_service, !no_hooks, binary.as_deref()),
+        SubCmd::Uninstall {
+            no_service,
+            no_hooks,
+        } => run_uninstall(!no_service, !no_hooks),
+    }
+}
+
+fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
+    let mut raw = String::new();
+    if !io::stdin().is_terminal() {
+        let _ = io::stdin().read_to_string(&mut raw);
+    }
+
+    let action = parse_hook_payload(&raw, event, Some(source));
+    let resolved_source = match &action {
+        HookAction::Start { source, .. }
+        | HookAction::KeepAlive { source, .. }
+        | HookAction::Stop { source, .. } => source.clone(),
+    };
+
+    match action {
+        HookAction::Start { id, label, source } | HookAction::KeepAlive { id, label, source } => {
+            let _ = ipc::send_start(&id, &label, &source, None, Duration::from_millis(250));
+        }
+        HookAction::Stop {
+            id,
+            label,
+            source,
+            outcome,
+        } => {
+            let res = ipc::send_stop(&id, &label, &source, outcome, Duration::from_millis(250));
+            if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
+                spawn_detached_sound(outcome);
+            }
+        }
+    }
+
+    println!("{}", hook_stdout_response(event, &resolved_source));
+    ExitCode::SUCCESS
+}
+
+/// Spawns `agentleman sound <kind>` completely detached from stdout/stderr/stdin so a
+/// synchronous agent hook never blocks waiting for audio playback to finish.
+fn spawn_detached_sound(outcome: AgentOutcome) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let sound_arg = match outcome {
+        AgentOutcome::Error => "agent-error",
+        _ => "agent-done",
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["sound", sound_arg]);
+    if platform::read_lid_closed() == Some(true) {
+        cmd.arg("--force-unmute");
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn print_agents() -> ExitCode {
+    let style = Style::stdout();
+    let st = match ipc::query_status(Duration::from_millis(300)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("agentleman agents: {e}");
+            eprintln!("hint: run `agentleman install` or `agentleman daemon` to start the daemon.");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("{}", style.bold("agentleman agents"));
+    println!("{}", style.divider());
+    print_daemon_summary(style, &st, false);
+    ExitCode::SUCCESS
+}
+
+fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
+    let armed = st.get("armed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let closed_engaged = st
+        .get("closed_lid_engaged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let manual_holders = st
+        .get("manual_holders")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let safety_tripped = st
+        .get("safety_tripped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let idle_rem = st.get("idle_remaining_secs").and_then(|v| v.as_u64());
+
+    let state_text = if safety_tripped {
+        style.red("safety-tripped (waiting for lid open)")
+    } else if manual_holders > 0 {
+        style.yellow(&format!("yielded to manual session ({manual_holders})"))
+    } else if let Some(rem) = idle_rem {
+        style.yellow(&format!("all done, suspending in {rem}s"))
+    } else if closed_engaged {
+        style.cyan("closed-lid active")
+    } else if armed {
+        style.green("armed")
+    } else {
+        style.dim("idle")
+    };
+
+    println!("  {}  {state_text}", style.dim("daemon "));
+
+    let active = st
+        .get("active")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if active.is_empty() {
+        println!("  {}  {}", style.dim("active "), style.dim("none"));
+    } else {
+        println!(
+            "  {}  {}",
+            style.dim("active "),
+            style.bold(&format!("{}", active.len()))
+        );
+        for item in &active {
+            let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("?");
+            let lbl = item.get("label").and_then(|v| v.as_str()).unwrap_or("?");
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let secs = item
+                .get("elapsed_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let short_id = if id.len() > 12 { &id[..12] } else { id };
+            println!(
+                "           {}  {}  {}  {}",
+                style.cyan(&format!("[{src}]")),
+                lbl,
+                format_duration(Duration::from_secs(secs)),
+                style.dim(short_id)
+            );
+        }
+    }
+
+    let recent = st
+        .get("recent")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let max_show = if compact { 3 } else { 10 };
+    if !recent.is_empty() {
+        println!("  {}", style.dim("recent "));
+        for item in recent.iter().take(max_show) {
+            let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("?");
+            let lbl = item.get("label").and_then(|v| v.as_str()).unwrap_or("?");
+            let outcome = item.get("outcome").and_then(|v| v.as_str()).unwrap_or("done");
+            let dur = item
+                .get("duration_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| format_duration(Duration::from_secs(s)))
+                .unwrap_or_else(|| "-".to_string());
+            let ago = item
+                .get("ago_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let outcome_styled = match outcome {
+                "error" => style.red(outcome),
+                "canceled" => style.yellow(outcome),
+                _ => style.green(outcome),
+            };
+            println!(
+                "           {}  {}  {}  {}  {}",
+                style.dim(&format!("[{src}]")),
+                lbl,
+                outcome_styled,
+                dur,
+                style.dim(&format!("({} ago)", format_duration(Duration::from_secs(ago))))
+            );
+        }
+    }
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .map_err(|_| "HOME environment variable is not set".to_string())
+}
+
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))
+}
+
+fn resolve_binary_path(explicit: Option<&str>) -> Result<String, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_string());
+    }
+    let exe = env::current_exe().map_err(|e| format!("failed to resolve current exe: {e}"))?;
+    let canon = fs::canonicalize(&exe).unwrap_or(exe);
+    Ok(canon.to_string_lossy().into_owned())
+}
+
+fn run_install(install_service: bool, install_hooks: bool, explicit_binary: Option<&str>) -> ExitCode {
+    let home = match home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("agentleman install: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let binary = match resolve_binary_path(explicit_binary) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("agentleman install: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut had_error = false;
+
+    if install_service {
+        #[cfg(target_os = "linux")]
+        {
+            let unit_path = home.join(".config/systemd/user/agentleman.service");
+            let unit_content = render_systemd_unit(&binary);
+            match write_atomic(&unit_path, &unit_content) {
+                Ok(()) => {
+                    println!("  service  wrote {}", unit_path.display());
+                    let reload = Command::new("systemctl")
+                        .args(["--user", "daemon-reload"])
+                        .status();
+                    let enable = Command::new("systemctl")
+                        .args(["--user", "enable", "agentleman.service"])
+                        .status();
+                    let restart = Command::new("systemctl")
+                        .args(["--user", "restart", "agentleman.service"])
+                        .status();
+                    match (reload, enable, restart) {
+                        (Ok(r), Ok(e), Ok(s)) if r.success() && e.success() && s.success() => {
+                            println!("  service  enabled and started agentleman.service");
+                        }
+                        _ => {
+                            eprintln!(
+                                "  service  warning: systemctl --user enable/restart failed (check `systemctl --user status agentleman.service`)"
+                            );
+                            had_error = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  service  error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("  service  skipped (systemd user service is Linux-only)");
+        }
+    }
+
+    if install_hooks {
+        let mut any_hook = false;
+
+        // Antigravity CLI (~/.gemini/config/hooks.json)
+        let gemini_dir = home.join(".gemini");
+        if gemini_dir.exists() {
+            any_hook = true;
+            let hooks_path = gemini_dir.join("config/hooks.json");
+            let existing = fs::read_to_string(&hooks_path).ok();
+            match merge_agy_hooks_json(existing.as_deref(), &binary)
+                .and_then(|out| write_atomic(&hooks_path, &out))
+            {
+                Ok(()) => println!("  hooks    configured agy ({})", hooks_path.display()),
+                Err(e) => {
+                    eprintln!("  hooks    agy error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+
+        // Claude Code (~/.claude/settings.json)
+        let claude_dir = env::var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join(".claude"));
+        if claude_dir.exists() {
+            any_hook = true;
+            let settings_path = claude_dir.join("settings.json");
+            let existing = fs::read_to_string(&settings_path).ok();
+            match merge_claude_settings_json(existing.as_deref(), &binary)
+                .and_then(|out| write_atomic(&settings_path, &out))
+            {
+                Ok(()) => println!("  hooks    configured claude ({})", settings_path.display()),
+                Err(e) => {
+                    eprintln!("  hooks    claude error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+
+        if !any_hook {
+            println!("  hooks    no supported agent config directory found (~/.gemini or ~/.claude)");
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_uninstall(remove_service: bool, remove_hooks: bool) -> ExitCode {
+    let home = match home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("agentleman uninstall: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut had_error = false;
+
+    if remove_hooks {
+        let agy_hooks = home.join(".gemini/config/hooks.json");
+        if agy_hooks.exists() {
+            match fs::read_to_string(&agy_hooks)
+                .map_err(|e| format!("read failed: {e}"))
+                .and_then(|raw| remove_agy_hooks_json(&raw))
+            {
+                Ok(Some(updated)) => {
+                    if let Err(e) = write_atomic(&agy_hooks, &updated) {
+                        eprintln!("  hooks    agy error: {e}");
+                        had_error = true;
+                    } else {
+                        println!("  hooks    removed agentleman from {}", agy_hooks.display());
+                    }
+                }
+                Ok(None) => {
+                    let _ = fs::remove_file(&agy_hooks);
+                    println!("  hooks    removed {}", agy_hooks.display());
+                }
+                Err(e) => {
+                    eprintln!("  hooks    agy error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+
+        let claude_dir = env::var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join(".claude"));
+        let claude_settings = claude_dir.join("settings.json");
+        if claude_settings.exists() {
+            match fs::read_to_string(&claude_settings)
+                .map_err(|e| format!("read failed: {e}"))
+                .and_then(|raw| remove_claude_settings_json(&raw))
+                .and_then(|updated| write_atomic(&claude_settings, &updated))
+            {
+                Ok(()) => println!(
+                    "  hooks    removed agentleman from {}",
+                    claude_settings.display()
+                ),
+                Err(e) => {
+                    eprintln!("  hooks    claude error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+    }
+
+    if remove_service {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", "agentleman.service"])
+                .status();
+            let unit_path = home.join(".config/systemd/user/agentleman.service");
+            if unit_path.exists() {
+                if let Err(e) = fs::remove_file(&unit_path) {
+                    eprintln!("  service  error removing {}: {e}", unit_path.display());
+                    had_error = true;
+                } else {
+                    println!("  service  removed {}", unit_path.display());
+                }
+            }
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_legacy_flags_wrapped_commands_and_subcommands() {
+        let c = Cli::try_parse_from(["agentleman"]).unwrap();
+        assert!(c.subcommand.is_none());
+        assert!(c.command.is_empty());
+
+        let c = Cli::try_parse_from(["agentleman", "--for", "2h"]).unwrap();
+        assert!(c.subcommand.is_none());
+        assert_eq!(c.duration.as_deref(), Some("2h"));
+
+        let c = Cli::try_parse_from(["agentleman", "--", "claude", "--help"]).unwrap();
+        assert!(c.subcommand.is_none());
+        assert_eq!(c.command, vec!["claude", "--help"]);
+
+        // Wrapped command whose name matches a subcommand still parses as command after `--`
+        let c = Cli::try_parse_from(["agentleman", "--", "start", "foo"]).unwrap();
+        assert!(c.subcommand.is_none());
+        assert_eq!(c.command, vec!["start", "foo"]);
+
+        let c = Cli::try_parse_from(["agentleman", "daemon", "--idle-grace", "45"]).unwrap();
+        match c.subcommand {
+            Some(SubCmd::Daemon { idle_grace, .. }) => assert_eq!(idle_grace, 45),
+            other => panic!("expected Daemon, got {other:?}"),
+        }
+
+        let c = Cli::try_parse_from(["agentleman", "hook", "stop", "--source", "agy"]).unwrap();
+        match c.subcommand {
+            Some(SubCmd::Hook {
+                event: CliHookEvent::Stop,
+                source,
+            }) => assert_eq!(source, "agy"),
+            other => panic!("expected Hook Stop, got {other:?}"),
+        }
+
+        let c = Cli::try_parse_from(["agentleman", "start", "job1", "--label", "build"]).unwrap();
+        match c.subcommand {
+            Some(SubCmd::Start { id, label, .. }) => {
+                assert_eq!(id, "job1");
+                assert_eq!(label.as_deref(), Some("build"));
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
     }
 }

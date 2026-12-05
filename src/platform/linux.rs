@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1715,6 +1715,25 @@ fn play_pcm_raw(pcm: &[u8], stream_volume: &str) {
     }
 }
 
+fn audio_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if ret == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
 /// Handles audio cleanly on lid close:
 /// 1. If any MPRIS player (Spotify, browser, etc.) is playing and `pause_media` is true:
 ///    smoothly fades out (~450ms) and pauses all playing players permanently (so playback
@@ -1723,6 +1742,7 @@ fn play_pcm_raw(pcm: &[u8], stream_volume: &str) {
 ///    or at 0%, while keeping all other audio streams muted so nothing leaks or spikes.
 /// 3. Restores the exact original sink volume/mute state (with media left paused).
 pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
+    let _audio_guard = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
     let playing = if pause_media {
         list_playing_mpris_players()
     } else {
@@ -1772,8 +1792,32 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
 }
 
 pub fn play_sound(kind: SoundKind) {
+    play_sound_ex(kind, true);
+}
+
+/// Plays a synthesized chime.
+/// - `force_unmute = true`: temporarily mutes other streams and sets a quiet consistent sink
+///   volume so the chime is audible even when the laptop is muted (used when lid is closed or
+///   before suspend), then restores the exact original volume/mute state.
+/// - `force_unmute = false`: respects the user's mute state (stays silent if muted or at 0%
+///   volume) and mixes gently into PipeWire without disturbing playing audio.
+pub fn play_sound_ex(kind: SoundKind, force_unmute: bool) {
+    let _audio_guard = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+    if !force_unmute {
+        if let Some((vol, muted)) = get_default_sink_volume() {
+            if muted || vol <= 0.005 {
+                return;
+            }
+        }
+        let pcm = generate_sound_pcm(44_100, kind);
+        play_pcm_raw(&pcm, "0.60");
+        return;
+    }
+
     let target_vol = match kind {
         SoundKind::LidClose => 0.22,
+        SoundKind::AgentDone | SoundKind::AllAgentsDone | SoundKind::AgentError => 0.24,
         SoundKind::Sleep => 0.28,
         SoundKind::UrgentSleep => 0.36,
     };
