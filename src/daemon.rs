@@ -542,9 +542,6 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         "All agents finished and idle grace elapsed.",
                         false,
                     );
-                    if !cfg.no_beep {
-                        platform::play_sound_ex(SoundKind::Sleep, true);
-                    }
                     if let Err(e) = platform::suspend_system() {
                         eprintln!("[agentleman-daemon] suspend failed: {e}");
                     }
