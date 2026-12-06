@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -230,8 +230,8 @@ impl WakeGuard {
         let mut summary = Vec::new();
         let warnings = Vec::new();
 
-        let system_conn = Connection::system()
-            .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
+        let system_conn =
+            Connection::system().map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
 
         // 1. systemd-logind block inhibitor for lid-switch + sleep + idle
         let inhibit_reply = system_conn
@@ -512,8 +512,7 @@ fn hold_power_saver(conn: &Connection, reason: &str) -> Result<PowerProfileHold,
     Err(last_err)
 }
 
-type BluezManagedObjects =
-    HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type BluezManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// Powers off BlueZ adapters if and only if no Bluetooth device is currently connected.
 /// Returns the object paths of adapters that were powered off so they can be restored on lid open.
@@ -1107,8 +1106,10 @@ fn read_temperature() -> (Option<f32>, Option<String>) {
         return (None, None);
     };
 
-    let mut zones: Vec<(String, f32)> = Vec::new();
-
+    // Discover zone types first without reading `temp`, because ACPI EC-backed zones
+    // (such as `acpitz` and `TCPU`) trigger multiple ACPI EC GPE interrupts per read,
+    // whereas CPU MSR zones like `x86_pkg_temp` cost zero EC transactions.
+    let mut zone_paths: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -1119,40 +1120,44 @@ fn read_temperature() -> (Option<f32>, Option<String>) {
         let Ok(ztype) = fs::read_to_string(path.join("type")) else {
             continue;
         };
-        let Ok(temp_raw) = fs::read_to_string(path.join("temp")) else {
-            continue;
-        };
-        let ztype = ztype.trim().to_string();
-        let Ok(millic) = temp_raw.trim().parse::<i64>() else {
-            continue;
-        };
-        if millic <= 0 || millic > 150_000 {
-            continue;
-        }
-        zones.push((ztype, millic as f32 / 1000.0));
+        zone_paths.push((ztype.trim().to_string(), path));
     }
 
-    // Priority order for CPU / package sensors
+    let read_valid_temp = |path: &Path| -> Option<f32> {
+        let temp_raw = fs::read_to_string(path.join("temp")).ok()?;
+        let millic = temp_raw.trim().parse::<i64>().ok()?;
+        if millic <= 0 || millic > 150_000 {
+            return None;
+        }
+        Some(millic as f32 / 1000.0)
+    };
+
+    // Priority order for CPU / package sensors (zero-EC sensors first)
     let preferred = [
         "x86_pkg_temp",
-        "TCPU",
         "coretemp",
         "k10temp",
         "zenpower",
         "cpu-thermal",
+        "TCPU",
         "acpitz",
     ];
 
     for want in preferred {
-        if let Some((ztype, temp)) = zones.iter().find(|(t, _)| t.eq_ignore_ascii_case(want)) {
-            return (Some(*temp), Some(ztype.clone()));
+        if let Some((ztype, path)) = zone_paths
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(want))
+            && let Some(temp) = read_valid_temp(path)
+        {
+            return (Some(temp), Some(ztype.clone()));
         }
     }
 
     // Fallback: hottest valid thermal zone (ignoring dummy INT3400 Thermal)
-    zones
+    zone_paths
         .into_iter()
         .filter(|(t, _)| !t.eq_ignore_ascii_case("INT3400 Thermal"))
+        .filter_map(|(t, p)| read_valid_temp(&p).map(|v| (t, v)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(t, v)| (Some(v), Some(t)))
         .unwrap_or((None, None))
@@ -1294,8 +1299,64 @@ pub fn read_internal_display() -> (Option<bool>, Option<String>) {
     (is_on, detail)
 }
 
+fn find_lid_evdev_path() -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/input").ok()?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("event"))
+        })
+        .collect();
+    paths.sort();
+
+    for entry in paths {
+        let Ok(name) = fs::read_to_string(entry.join("device/name")) else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("Lid Switch")
+            && let Some(ev) = entry.file_name()
+        {
+            return Some(Path::new("/dev/input").join(ev));
+        }
+    }
+    None
+}
+
+fn read_lid_closed_evdev() -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::OnceLock;
+
+    // EVIOCGSW(8): _IOC(_IOC_READ, 'E', 0x1b, 8) -> queries kernel cached switch bitmask
+    // without executing ACPI _LID or triggering EC GPE interrupts.
+    const EVIOCGSW_8: libc::Ioctl = 0x8008_451b_u32 as libc::Ioctl;
+
+    static LID_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let path = LID_PATH.get_or_init(find_lid_evdev_path).as_ref()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let mut bits = [0u8; 8];
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGSW_8, bits.as_mut_ptr()) };
+    if rc < 0 {
+        return None;
+    }
+    // SW_LID is bit 0.
+    Some((bits[0] & 1) != 0)
+}
+
 pub fn read_lid_closed() -> Option<bool> {
-    // Fast path: /proc/acpi/button/lid/*/state
+    // Zero-EC fast path: kernel cached SW_LID bit via evdev EVIOCGSW.
+    if let Some(closed) = read_lid_closed_evdev() {
+        return Some(closed);
+    }
+
+    // Fallback: /proc/acpi/button/lid/*/state
     if let Ok(entries) = fs::read_dir("/proc/acpi/button/lid") {
         for entry in entries.flatten() {
             if let Ok(content) = fs::read_to_string(entry.path().join("state")) {
@@ -1681,16 +1742,13 @@ fn play_pcm_raw(pcm: &[u8], stream_volume: &str) {
         ),
         (
             "paplay",
-            &[
-                "--raw",
-                "--rate=44100",
-                "--format=s16le",
-                "--channels=1",
-            ],
+            &["--raw", "--rate=44100", "--format=s16le", "--channels=1"],
         ),
         (
             "aplay",
-            &["-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "1", "-"],
+            &[
+                "-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "1", "-",
+            ],
         ),
     ];
 
