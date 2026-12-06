@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
+use crate::bookkeeping::{
+    HookHostProcess, classify_agent_cli_process, lookup_proc_environ, parse_env_truthy,
+    parse_proc_cmdline, parse_proc_stat_ppid_tty,
+};
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::state::{
     DEFAULT_EC_PATH, NetSample, PwmStep, SideLedColor, SoundKind, compute_breathe_step,
@@ -1790,6 +1794,65 @@ pub fn is_pid_alive(pid: u32) -> bool {
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::EPERM)
     )
+}
+
+/// Walks Linux `/proc` ancestors starting from our parent PID to find the hosting agent CLI
+/// process (`agy` or `claude`), inspect its argv/TTY/environ, and detect whether it is nested
+/// inside another agent CLI process.
+pub fn inspect_hook_host_process() -> HookHostProcess {
+    let mut host = HookHostProcess::default();
+    let mut saw_non_agent_above_host = false;
+    let mut pid = unsafe { libc::getppid() as u32 };
+
+    for _ in 0..32 {
+        if pid <= 1 {
+            break;
+        }
+        let proc_dir = format!("/proc/{pid}");
+        let Ok(stat) = fs::read_to_string(format!("{proc_dir}/stat")) else {
+            break;
+        };
+        let Some((ppid, tty_nr)) = parse_proc_stat_ppid_tty(&stat) else {
+            break;
+        };
+        let comm = fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
+        let args = fs::read(format!("{proc_dir}/cmdline"))
+            .map(|b| parse_proc_cmdline(&b))
+            .unwrap_or_default();
+
+        if let Some(agent_name) = classify_agent_cli_process(&comm, &args) {
+            if host.pid.is_none() {
+                let environ = fs::read(format!("{proc_dir}/environ")).unwrap_or_default();
+                host.pid = Some(pid);
+                host.name = Some(agent_name.to_string());
+                host.args = args;
+                host.has_tty = Some(tty_nr != 0);
+                host.host_nested_delegate_env =
+                    parse_env_truthy(lookup_proc_environ(&environ, "AGY_NESTED_DELEGATE"));
+                host.host_ignore_env =
+                    parse_env_truthy(lookup_proc_environ(&environ, "AGENTLEMAN_IGNORE"))
+                        || parse_env_truthy(lookup_proc_environ(&environ, "AGENTLEMAN_DISABLE"));
+                host.host_force_env =
+                    parse_env_truthy(lookup_proc_environ(&environ, "AGENTLEMAN_FORCE"))
+                        || parse_env_truthy(lookup_proc_environ(&environ, "AGENTLEMAN_TRACK"));
+            } else if saw_non_agent_above_host || host.name.as_deref() != Some(agent_name) {
+                // Only count as nested if a non-agent process (e.g. bash/tool runner) sits in
+                // between or it is a different agent binary; direct same-name shims/wrappers
+                // (e.g. Volta/asdf/mise) are treated as part of the same host.
+                host.has_agent_ancestor = true;
+                break;
+            }
+        } else if host.pid.is_some() {
+            saw_non_agent_above_host = true;
+        }
+
+        if ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+
+    host
 }
 
 /// Handles audio cleanly on lid close:

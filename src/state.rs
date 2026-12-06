@@ -270,10 +270,7 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
             synthesize_chime(
                 sample_rate,
                 480,
-                &[
-                    (30, 523.25, 240, 0.38),
-                    (135, 783.99, 310, 0.42),
-                ],
+                &[(30, 523.25, 240, 0.38), (135, 783.99, 310, 0.42)],
             )
         }
         SoundKind::Sleep => {
@@ -281,10 +278,7 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
             synthesize_chime(
                 sample_rate,
                 560,
-                &[
-                    (30, 783.99, 250, 0.38),
-                    (165, 523.25, 350, 0.40),
-                ],
+                &[(30, 783.99, 250, 0.38), (165, 523.25, 350, 0.40)],
             )
         }
         SoundKind::UrgentSleep => {
@@ -307,10 +301,7 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
             synthesize_chime(
                 sample_rate,
                 480,
-                &[
-                    (20, 659.25, 230, 0.36),
-                    (120, 880.00, 320, 0.42),
-                ],
+                &[(20, 659.25, 230, 0.36), (120, 880.00, 320, 0.42)],
             )
         }
         SoundKind::AllAgentsDone => {
@@ -330,10 +321,7 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
             synthesize_chime(
                 sample_rate,
                 500,
-                &[
-                    (20, 880.00, 220, 0.35),
-                    (145, 659.25, 320, 0.38),
-                ],
+                &[(20, 880.00, 220, 0.35), (145, 659.25, 320, 0.38)],
             )
         }
     }
@@ -341,11 +329,7 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
 
 /// Mixes overlapping warm bell-like notes `(start_ms, freq_hz, dur_ms, gain)` with
 /// soft 2nd/3rd harmonics, smooth 8ms attack, and natural exponential decay.
-fn synthesize_chime(
-    sample_rate: u32,
-    total_ms: u32,
-    notes: &[(u32, f64, u32, f64)],
-) -> Vec<u8> {
+fn synthesize_chime(sample_rate: u32, total_ms: u32, notes: &[(u32, f64, u32, f64)]) -> Vec<u8> {
     let total_samples = ((sample_rate as u64 * total_ms as u64) / 1000) as usize;
     let mut mix = vec![0.0_f64; total_samples];
     let sr = sample_rate as f64;
@@ -384,7 +368,9 @@ fn synthesize_chime(
 
     let mut out = Vec::with_capacity(total_samples * 2);
     for s in mix {
-        let clamped = (s * i16::MAX as f64).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        let clamped = (s * i16::MAX as f64)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&clamped.to_le_bytes());
     }
     out
@@ -513,7 +499,10 @@ impl NetTracker {
                 Some(format!("Net: ok{via}"))
             }
         } else {
-            Some(format!("Net: down ({} lost){via}", self.current_loss_streak))
+            Some(format!(
+                "Net: down ({} lost){via}",
+                self.current_loss_streak
+            ))
         }
     }
 
@@ -632,7 +621,11 @@ impl ClosedSessionTracker {
         }
     }
 
-    pub fn finish(mut self, ended_at: Duration, end_reading: &SensorReading) -> ClosedSessionSummary {
+    pub fn finish(
+        mut self,
+        ended_at: Duration,
+        end_reading: &SensorReading,
+    ) -> ClosedSessionSummary {
         self.record_sample(end_reading);
         let battery_change = match (self.start_battery_pct, self.end_battery_pct) {
             (Some(b0), Some(b1)) => Some((b0, b1)),
@@ -736,9 +729,13 @@ impl StopReason {
 pub enum LidAction {
     None,
     /// Lid transitioned open -> closed: engage closed-lid protections and optionally lock screen.
-    EnteredClosed { lock_screen: bool },
+    EnteredClosed {
+        lock_screen: bool,
+    },
     /// Lid transitioned closed -> open: disengage closed-lid protections and optionally wake prompt.
-    EnteredOpen { wake_prompt: bool },
+    EnteredOpen {
+        wake_prompt: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1067,7 +1064,11 @@ mod tests {
         }
     }
 
-    fn reading(temp_c: Option<f32>, battery_pct: Option<u8>, status: Option<&str>) -> SensorReading {
+    fn reading(
+        temp_c: Option<f32>,
+        battery_pct: Option<u8>,
+        status: Option<&str>,
+    ) -> SensorReading {
         SensorReading {
             temp_c,
             battery_pct,
@@ -1155,27 +1156,42 @@ mod tests {
         let mut state = GuardState::new(default_config(), Some(true));
 
         // Spike starts at t=10s
-        let ev = state.on_sensor_sample(Duration::from_secs(10), &reading(Some(86.0), Some(80), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(10),
+            &reading(Some(86.0), Some(80), Some("Discharging")),
+        );
         assert_eq!(ev.stop, None);
         assert!(ev.overheat_warning);
 
         // Still hot at t=24s (14s elapsed < 15s grace)
-        let ev = state.on_sensor_sample(Duration::from_secs(24), &reading(Some(88.0), Some(80), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(24),
+            &reading(Some(88.0), Some(80), Some("Discharging")),
+        );
         assert_eq!(ev.stop, None);
         assert!(ev.overheat_warning);
 
         // Cools down at t=25s -> resets grace timer
-        let ev = state.on_sensor_sample(Duration::from_secs(25), &reading(Some(80.0), Some(80), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(25),
+            &reading(Some(80.0), Some(80), Some("Discharging")),
+        );
         assert_eq!(ev.stop, None);
         assert!(!ev.overheat_warning);
 
         // Heats up again at t=30s
-        let ev = state.on_sensor_sample(Duration::from_secs(30), &reading(Some(90.0), Some(80), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(30),
+            &reading(Some(90.0), Some(80), Some("Discharging")),
+        );
         assert_eq!(ev.stop, None);
         assert!(ev.overheat_warning);
 
         // Sustained 15s later at t=45s -> trips thermal guard
-        let ev = state.on_sensor_sample(Duration::from_secs(45), &reading(Some(91.5), Some(80), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(45),
+            &reading(Some(91.5), Some(80), Some("Discharging")),
+        );
         assert_eq!(ev.stop, Some(StopReason::Overheat(91.5)));
         assert_eq!(ev.stop.unwrap().exit_code(), 3);
     }
@@ -1185,11 +1201,17 @@ mod tests {
         let mut state = GuardState::new(default_config(), Some(true));
 
         // Low battery while charging should NOT trip
-        let ev = state.on_sensor_sample(Duration::from_secs(2), &reading(Some(50.0), Some(10), Some("Charging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(2),
+            &reading(Some(50.0), Some(10), Some("Charging")),
+        );
         assert_eq!(ev.stop, None);
 
         // Low battery while discharging trips immediately
-        let ev = state.on_sensor_sample(Duration::from_secs(4), &reading(Some(50.0), Some(15), Some("Discharging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(4),
+            &reading(Some(50.0), Some(15), Some("Discharging")),
+        );
         assert_eq!(ev.stop, Some(StopReason::LowBattery(15)));
         assert_eq!(ev.stop.unwrap().exit_code(), 4);
     }
@@ -1203,7 +1225,10 @@ mod tests {
         assert!(!state.check_timeout(Duration::from_secs(119)));
         assert!(state.check_timeout(Duration::from_secs(120)));
 
-        let ev = state.on_sensor_sample(Duration::from_secs(120), &reading(Some(50.0), Some(80), Some("Charging")));
+        let ev = state.on_sensor_sample(
+            Duration::from_secs(120),
+            &reading(Some(50.0), Some(80), Some("Charging")),
+        );
         assert_eq!(ev.stop, Some(StopReason::Timeout));
     }
 
@@ -1235,9 +1260,17 @@ mod tests {
         };
         let mut tracker = LidTestTracker::new(default_config(), &start);
         tracker.record_heartbeat(Duration::from_millis(250));
-        tracker.record_display(Duration::from_millis(250), Some(true), Some("dpms=On".to_string()));
+        tracker.record_display(
+            Duration::from_millis(250),
+            Some(true),
+            Some("dpms=On".to_string()),
+        );
         tracker.record_heartbeat(Duration::from_millis(260));
-        tracker.record_display(Duration::from_millis(510), Some(false), Some("dpms=Off".to_string()));
+        tracker.record_display(
+            Duration::from_millis(510),
+            Some(false),
+            Some("dpms=Off".to_string()),
+        );
 
         let sample = SensorReading {
             temp_c: Some(56.0),
@@ -1257,7 +1290,10 @@ mod tests {
         assert!(!report_ok.slept);
         assert_eq!(report_ok.heartbeats, 2);
         assert_eq!(report_ok.display_off_ticks, 1);
-        assert_eq!(report_ok.first_display_off_after, Some(Duration::from_millis(510)));
+        assert_eq!(
+            report_ok.first_display_off_after,
+            Some(Duration::from_millis(510))
+        );
         assert_eq!(report_ok.temp_range, Some((52.0, 56.0)));
         assert_eq!(report_ok.battery_change, Some((80, 79)));
 
@@ -1383,7 +1419,10 @@ mod tests {
 
     #[test]
     fn parse_wpctl_and_sink_input_helpers() {
-        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0.0, true)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 0.00 [MUTED]\n"),
+            Some((0.0, true))
+        );
         assert_eq!(parse_wpctl_volume("Volume: 0.45\n"), Some((0.45, false)));
         assert_eq!(parse_wpctl_volume("garbage"), None);
 
@@ -1445,10 +1484,22 @@ Sink Input #809
             SideLedColor::Off
         );
 
-        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 0), SideLedColor::White);
-        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 1), SideLedColor::Orange);
-        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 2), SideLedColor::Amber);
-        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 3), SideLedColor::White);
+        assert_eq!(
+            resolve_side_led_color(SideLedColor::Cycle, 0),
+            SideLedColor::White
+        );
+        assert_eq!(
+            resolve_side_led_color(SideLedColor::Cycle, 1),
+            SideLedColor::Orange
+        );
+        assert_eq!(
+            resolve_side_led_color(SideLedColor::Cycle, 2),
+            SideLedColor::Amber
+        );
+        assert_eq!(
+            resolve_side_led_color(SideLedColor::Cycle, 3),
+            SideLedColor::White
+        );
 
         assert_eq!(
             normalize_acpi_ec_path(r"\_SB_.PC00.LPCB.EC__"),

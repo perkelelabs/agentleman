@@ -10,24 +10,25 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use bookkeeping::{
-    AgentOutcome, BookkeeperConfig, HookAction, HookEvent, hook_stdout_response,
-    merge_agy_hooks_json, merge_claude_settings_json, parse_hook_payload, remove_agy_hooks_json,
-    remove_claude_settings_json, render_systemd_unit,
+    AgentOutcome, BookkeeperConfig, HookAction, HookEnvContext, HookEvent, HookFilterDecision,
+    hook_stdout_response, merge_agy_hooks_json, merge_claude_settings_json, parse_env_truthy,
+    parse_hook_payload, remove_agy_hooks_json, remove_claude_settings_json, render_systemd_unit,
+    should_track_hook,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
 use platform::WakeGuard;
 use state::{
-    ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction,
-    LidTestTracker, NetTracker, SoundKind, StopReason,
+    ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction, LidTestTracker,
+    NetTracker, SoundKind, StopReason,
 };
 
 const DIVIDER: &str = "──────────────────────────────────────────────────────────────────────";
@@ -258,11 +259,7 @@ impl NetProbeGuard {
     pub(crate) fn finish(self) -> (Duration, NetTracker) {
         self.signal_stop();
         let elapsed = self.started.elapsed();
-        let snapshot = self
-            .tracker
-            .lock()
-            .map(|t| t.clone())
-            .unwrap_or_default();
+        let snapshot = self.tracker.lock().map(|t| t.clone()).unwrap_or_default();
         (elapsed, snapshot)
     }
 }
@@ -1132,16 +1129,28 @@ fn print_status() {
     println!("{}", style.divider());
     if let Some(t) = reading.temp_c {
         let src = reading.temp_source.as_deref().unwrap_or("?");
-        println!("  {}  {t:.1} °C {}", style.dim("temp   "), style.dim(&format!("({src})")));
+        println!(
+            "  {}  {t:.1} °C {}",
+            style.dim("temp   "),
+            style.dim(&format!("({src})"))
+        );
     } else {
         println!("  {}  unavailable", style.dim("temp   "));
     }
     if let Some(pct) = reading.battery_pct {
         let st = reading.battery_status.as_deref().unwrap_or("?");
         if let Some(w) = reading.power_watts {
-            println!("  {}  {pct}% {}", style.dim("battery"), style.dim(&format!("({st}, {w:.1} W)")));
+            println!(
+                "  {}  {pct}% {}",
+                style.dim("battery"),
+                style.dim(&format!("({st}, {w:.1} W)"))
+            );
         } else {
-            println!("  {}  {pct}% {}", style.dim("battery"), style.dim(&format!("({st})")));
+            println!(
+                "  {}  {pct}% {}",
+                style.dim("battery"),
+                style.dim(&format!("({st})"))
+            );
         }
     } else {
         println!("  {}  unavailable", style.dim("battery"));
@@ -1154,11 +1163,19 @@ fn print_status() {
     match reading.display_on {
         Some(true) => {
             let det = reading.display_detail.as_deref().unwrap_or("");
-            println!("  {}  on {}", style.dim("display"), style.dim(&format!("({det})")));
+            println!(
+                "  {}  on {}",
+                style.dim("display"),
+                style.dim(&format!("({det})"))
+            );
         }
         Some(false) => {
             let det = reading.display_detail.as_deref().unwrap_or("");
-            println!("  {}  off {}", style.dim("display"), style.dim(&format!("({det})")));
+            println!(
+                "  {}  off {}",
+                style.dim("display"),
+                style.dim(&format!("({det})"))
+            );
         }
         None => println!("  {}  unavailable", style.dim("display")),
     }
@@ -1354,7 +1371,10 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
     if let Some(reason) = safety_abort {
         let msg = match reason {
             StopReason::Overheat(t) => {
-                format!("Thermal guard tripped ({t:.1} °C >= {:.0} °C)", cli.max_temp)
+                format!(
+                    "Thermal guard tripped ({t:.1} °C >= {:.0} °C)",
+                    cli.max_temp
+                )
             }
             StopReason::LowBattery(pct) => {
                 format!("Battery guard tripped ({pct}% <= {}%)", cli.min_battery)
@@ -1495,7 +1515,15 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let pane = detect_kukka_pane();
-            match ipc::send_start(id, lbl, source, None, pane, *pid, Duration::from_millis(500)) {
+            match ipc::send_start(
+                id,
+                lbl,
+                source,
+                None,
+                pane,
+                *pid,
+                Duration::from_millis(500),
+            ) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1584,19 +1612,43 @@ fn detect_kukka_pane() -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
+fn collect_hook_env_context() -> HookEnvContext {
+    let env_truthy = |key: &str| parse_env_truthy(env::var(key).ok().as_deref());
+    HookEnvContext {
+        ignore: env_truthy("AGENTLEMAN_IGNORE") || env_truthy("AGENTLEMAN_DISABLE"),
+        force: env_truthy("AGENTLEMAN_FORCE") || env_truthy("AGENTLEMAN_TRACK"),
+        agy_nested_delegate: env_truthy("AGY_NESTED_DELEGATE"),
+        host: platform::inspect_hook_host_process(),
+    }
+}
+
 fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     let mut raw = String::new();
     if !io::stdin().is_terminal() {
         let _ = io::stdin().read_to_string(&mut raw);
     }
 
-    let pane = detect_kukka_pane();
     let action = parse_hook_payload(&raw, event, Some(source));
     let resolved_source = match &action {
         HookAction::Start { source, .. }
         | HookAction::KeepAlive { source, .. }
         | HookAction::Stop { source, .. } => source.clone(),
     };
+
+    let hook_ctx = collect_hook_env_context();
+    if let HookFilterDecision::Ignore(reason) = should_track_hook(&hook_ctx) {
+        if parse_env_truthy(env::var("AGENTLEMAN_DEBUG").ok().as_deref()) {
+            eprintln!(
+                "[agentleman-hook] ignored ({reason}): host={:?} pid={:?} tty={:?}",
+                hook_ctx.host.name, hook_ctx.host.pid, hook_ctx.host.has_tty
+            );
+        }
+        println!("{}", hook_stdout_response(event, &resolved_source));
+        return ExitCode::SUCCESS;
+    }
+
+    let pane = detect_kukka_pane();
+    let host_pid = hook_ctx.host.pid;
 
     match action {
         HookAction::Start {
@@ -1617,7 +1669,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 &source,
                 detail.as_deref(),
                 pane,
-                None,
+                host_pid,
                 Duration::from_millis(250),
             );
         }
@@ -1767,16 +1819,16 @@ fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
         for item in recent.iter().take(max_show) {
             let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("?");
             let lbl = item.get("label").and_then(|v| v.as_str()).unwrap_or("?");
-            let outcome = item.get("outcome").and_then(|v| v.as_str()).unwrap_or("done");
+            let outcome = item
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .unwrap_or("done");
             let dur = item
                 .get("duration_secs")
                 .and_then(|v| v.as_u64())
                 .map(|s| format_duration(Duration::from_secs(s)))
                 .unwrap_or_else(|| "-".to_string());
-            let ago = item
-                .get("ago_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let ago = item.get("ago_secs").and_then(|v| v.as_u64()).unwrap_or(0);
             let outcome_styled = match outcome {
                 "error" => style.red(outcome),
                 "canceled" => style.yellow(outcome),
@@ -1793,7 +1845,10 @@ fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
                 lbl,
                 outcome_styled,
                 dur,
-                style.dim(&format!("({} ago)", format_duration(Duration::from_secs(ago)))),
+                style.dim(&format!(
+                    "({} ago)",
+                    format_duration(Duration::from_secs(ago))
+                )),
                 style.dim(&detail_suffix)
             );
         }
@@ -1813,8 +1868,13 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))
+    fs::rename(&tmp, path).map_err(|e| {
+        format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
+    })
 }
 
 fn resolve_binary_path(explicit: Option<&str>) -> Result<String, String> {
@@ -1826,7 +1886,11 @@ fn resolve_binary_path(explicit: Option<&str>) -> Result<String, String> {
     Ok(canon.to_string_lossy().into_owned())
 }
 
-fn run_install(install_service: bool, install_hooks: bool, explicit_binary: Option<&str>) -> ExitCode {
+fn run_install(
+    install_service: bool,
+    install_hooks: bool,
+    explicit_binary: Option<&str>,
+) -> ExitCode {
     let home = match home_dir() {
         Ok(h) => h,
         Err(e) => {
@@ -1925,7 +1989,9 @@ fn run_install(install_service: bool, install_hooks: bool, explicit_binary: Opti
         }
 
         if !any_hook {
-            println!("  hooks    no supported agent config directory found (~/.gemini or ~/.claude)");
+            println!(
+                "  hooks    no supported agent config directory found (~/.gemini or ~/.claude)"
+            );
         }
     }
 

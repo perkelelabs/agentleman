@@ -279,8 +279,8 @@ fn send_reply(mut stream: UnixStream, reply_rx: Receiver<String>) {
 }
 
 fn send_request_to(path: &Path, payload: &Value, timeout: Duration) -> Result<Value, String> {
-    let mut stream =
-        UnixStream::connect(path).map_err(|e| format!("daemon not reachable ({}): {e}", path.display()))?;
+    let mut stream = UnixStream::connect(path)
+        .map_err(|e| format!("daemon not reachable ({}): {e}", path.display()))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 

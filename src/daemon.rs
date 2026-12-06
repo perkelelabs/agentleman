@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::NetProbeGuard;
 use crate::bookkeeping::{
     AgentOutcome, Bookkeeper, BookkeeperConfig, format_stop_notification, notification_id,
 };
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
 use crate::platform::{self, WakeGuard};
-use crate::state::{ClosedSessionTracker, GuardConfig, GuardState, LidAction, SoundKind, StopReason};
-use crate::NetProbeGuard;
+use crate::state::{
+    ClosedSessionTracker, GuardConfig, GuardState, LidAction, SoundKind, StopReason,
+};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -112,11 +114,8 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         }
                         *session_counter += 1;
                         let snap = platform::read_sensors();
-                        let mut sess = ClosedSessionTracker::new(
-                            *session_counter,
-                            started.elapsed(),
-                            &snap,
-                        );
+                        let mut sess =
+                            ClosedSessionTracker::new(*session_counter, started.elapsed(), &snap);
                         sess.warnings.extend(closed_prot.warnings);
                         *active_session = Some(sess);
                     }
@@ -228,14 +227,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_stop(
-                                now,
-                                &id,
-                                &label,
-                                &source,
-                                detail,
-                                kukka_pane,
-                                outcome,
-                                lid_closed,
+                                now, &id, &label, &source, detail, kukka_pane, outcome, lid_closed,
                             );
                             let _ = reply.send(
                                 json!({
@@ -485,7 +477,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     let end_reading = platform::read_sensors();
                     if let Some(sess) = active_session.take() {
                         let summary = sess.finish(now, &end_reading);
-                        log_closed_session(&summary, net_snap.as_ref().map(|(_, t)| t), &cfg.ping_host);
+                        log_closed_session(
+                            &summary,
+                            net_snap.as_ref().map(|(_, t)| t),
+                            &cfg.ping_host,
+                        );
                     }
                     if bookkeeper.on_lid_opened() {
                         // Drop wake guard immediately if no agents remain
@@ -526,7 +522,13 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 let eval = guard_state.on_sensor_sample(now, &reading);
                 if let Some(reason) = eval.stop {
                     bookkeeper.on_safety_trip();
-                    disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+                    disarm(
+                        &mut guard,
+                        &mut net_probe,
+                        &mut active_session,
+                        started,
+                        &cfg.ping_host,
+                    );
                     handle_safety_trip(&cfg, &reason);
                     continue;
                 }
@@ -566,8 +568,16 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 );
             }
             if tick.suspend_idle {
-                eprintln!("[agentleman-daemon] idle grace elapsed with lid closed; releasing guards and suspending");
-                disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+                eprintln!(
+                    "[agentleman-daemon] idle grace elapsed with lid closed; releasing guards and suspending"
+                );
+                disarm(
+                    &mut guard,
+                    &mut net_probe,
+                    &mut active_session,
+                    started,
+                    &cfg.ping_host,
+                );
                 if !cfg.no_suspend && platform::read_lid_closed().unwrap_or(false) {
                     platform::notify(
                         "agentleman: suspending",
@@ -593,7 +603,13 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         }
     }
 
-    disarm(&mut guard, &mut net_probe, &mut active_session, started, &cfg.ping_host);
+    disarm(
+        &mut guard,
+        &mut net_probe,
+        &mut active_session,
+        started,
+        &cfg.ping_host,
+    );
     eprintln!("[agentleman-daemon] stopped cleanly.");
     ExitCode::SUCCESS
 }

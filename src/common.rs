@@ -115,7 +115,9 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
             continue;
         } else {
             if num_buf.is_empty() {
-                return Err(format!("Invalid duration '{input}' (examples: 30m, 2h, 1h30m)"));
+                return Err(format!(
+                    "Invalid duration '{input}' (examples: 30m, 2h, 1h30m)"
+                ));
             }
             let val: u64 = num_buf
                 .parse()
@@ -129,7 +131,7 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
                 _ => {
                     return Err(format!(
                         "Unknown time unit '{ch}' in duration '{input}' (use s, m, h, or d)"
-                    ))
+                    ));
                 }
             };
             total_secs = total_secs
@@ -172,10 +174,7 @@ mod tests {
         assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
         assert_eq!(parse_duration("45m").unwrap(), Duration::from_secs(45 * 60));
         assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
-        assert_eq!(
-            parse_duration("1h30m").unwrap(),
-            Duration::from_secs(5400)
-        );
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5400));
         assert_eq!(parse_duration("15").unwrap(), Duration::from_secs(900));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("0").is_err());

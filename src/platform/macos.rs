@@ -1,5 +1,6 @@
 use std::process::{Child, Command, Stdio};
 
+use crate::bookkeeping::HookHostProcess;
 use crate::common::{ActiveProtection, SensorReading, WakeConfig};
 use crate::state::{NetSample, SoundKind, parse_ping_rtt_ms};
 
@@ -49,7 +50,13 @@ impl WakeGuard {
         }
     }
 
-    pub fn update_side_led(&mut self, _net_down: bool, _overheat_warn: bool, _low_battery_warn: bool) {}
+    pub fn update_side_led(
+        &mut self,
+        _net_down: bool,
+        _overheat_warn: bool,
+        _low_battery_warn: bool,
+    ) {
+    }
 
     pub fn disengage_closed_lid(&mut self) {}
 
@@ -233,6 +240,10 @@ pub fn is_pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+pub fn inspect_hook_host_process() -> HookHostProcess {
+    HookHostProcess::default()
+}
+
 pub fn play_sound(kind: SoundKind) {
     play_sound_ex(kind, true);
 }
@@ -269,10 +280,7 @@ pub fn suspend_system() -> Result<(), String> {
 }
 
 pub fn notify(summary: &str, body: &str, _critical: bool) {
-    let script = format!(
-        "display notification {:?} with title {:?}",
-        body, summary
-    );
+    let script = format!("display notification {:?} with title {:?}", body, summary);
     let _ = Command::new("osascript").args(["-e", &script]).status();
 }
 
