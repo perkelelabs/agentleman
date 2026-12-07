@@ -1,7 +1,12 @@
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
 
 use crate::bookkeeping::HookHostProcess;
 use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+use crate::ipc::IpcRequest;
 use crate::state::{NetSample, SoundKind, parse_ping_rtt_ms};
 
 pub struct WakeGuard {
@@ -244,7 +249,18 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     HookHostProcess::default()
 }
 
+pub fn inspect_codex_tui_for_cwd(_target_cwd: &str) -> (Option<u64>, bool) {
+    (None, false)
+}
+
 pub fn find_codex_tui_kukka_pane(_target_cwd: &str) -> Option<u64> {
+    None
+}
+
+pub fn start_codex_rollout_watcher(
+    _tx: Sender<IpcRequest>,
+    _stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
     None
 }
 

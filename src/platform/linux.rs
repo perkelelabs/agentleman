@@ -1,11 +1,15 @@
 use std::collections::HashMap;
+use std::env;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,11 +18,13 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::bookkeeping::{
-    HookHostProcess, classify_agent_cli_process, codex_effective_cwd, is_codex_app_server_args,
-    is_non_interactive_agent_args_for, lookup_proc_environ, parse_env_truthy, parse_proc_cmdline,
-    parse_proc_stat_ppid_tty, select_unique_kukka_pane,
+    CodexRolloutEvent, CodexRolloutParser, HookHostProcess, classify_agent_cli_process,
+    codex_effective_cwd, is_codex_app_server_args, is_non_interactive_agent_args_for,
+    lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ppid_tty,
+    select_unique_kukka_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
+use crate::ipc::IpcRequest;
 use crate::state::{
     DEFAULT_EC_PATH, NetSample, PwmStep, SideLedColor, SoundKind, compute_breathe_step,
     compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm, next_blink_state,
@@ -1856,20 +1862,20 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     host
 }
 
-/// Finds the Kukka pane ID of an interactive `codex` TUI whose workspace matches `target_cwd`.
-/// Used when Codex executes hooks inside its shared background `codex app-server` daemon, whose
-/// own inherited `KUKKA_PANE` belongs to whichever terminal originally spawned the daemon.
-pub fn find_codex_tui_kukka_pane(target_cwd: &str) -> Option<u64> {
+/// Inspects interactive `codex` TUI processes matching `target_cwd` and returns
+/// `(unique_kukka_pane, all_matching_ignored)`.
+pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> (Option<u64>, bool) {
     let target_path = Path::new(target_cwd.trim());
     if target_path.as_os_str().is_empty() {
-        return None;
+        return (None, false);
     }
     let target_canon = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
     let Ok(entries) = fs::read_dir("/proc") else {
-        return None;
+        return (None, false);
     };
 
     let mut candidates = Vec::new();
+    let mut ignored_flags = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1914,16 +1920,365 @@ pub fn find_codex_tui_kukka_pane(target_cwd: &str) -> Option<u64> {
         if eff_canon != target_canon {
             continue;
         }
-        let pane = fs::read(proc_dir.join("environ"))
-            .ok()
-            .and_then(|env_bytes| {
-                lookup_proc_environ(&env_bytes, "KUKKA_PANE")
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            });
+        let env_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
+        let pane = lookup_proc_environ(&env_bytes, "KUKKA_PANE")
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let ignored = parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_IGNORE"))
+            || parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_DISABLE"));
         candidates.push(pane);
+        ignored_flags.push(ignored);
     }
 
-    select_unique_kukka_pane(&candidates)
+    let all_ignored = !ignored_flags.is_empty() && ignored_flags.iter().all(|&v| v);
+    (select_unique_kukka_pane(&candidates), all_ignored)
+}
+
+/// Finds the Kukka pane ID of an interactive `codex` TUI whose workspace matches `target_cwd`.
+/// Used when Codex executes hooks inside its shared background `codex app-server` daemon, whose
+/// own inherited `KUKKA_PANE` belongs to whichever terminal originally spawned the daemon.
+pub fn find_codex_tui_kukka_pane(target_cwd: &str) -> Option<u64> {
+    inspect_codex_tui_for_cwd(target_cwd).0
+}
+
+struct InotifyFd(libc::c_int);
+
+impl Drop for InotifyFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RolloutFileState {
+    offset: u64,
+    parser: CodexRolloutParser,
+}
+
+struct CodexRolloutWatcher {
+    fd: InotifyFd,
+    codex_home: PathBuf,
+    sessions_dir: PathBuf,
+    wd_to_dir: HashMap<libc::c_int, PathBuf>,
+    dir_to_wd: HashMap<PathBuf, libc::c_int>,
+    files: HashMap<PathBuf, RolloutFileState>,
+}
+
+impl CodexRolloutWatcher {
+    fn watch_dir(&mut self, dir: &Path, mask: u32) {
+        if self.dir_to_wd.contains_key(dir) {
+            return;
+        }
+        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        let wd = unsafe { libc::inotify_add_watch(self.fd.0, cpath.as_ptr(), mask) };
+        if wd >= 0 {
+            self.wd_to_dir.insert(wd, dir.to_path_buf());
+            self.dir_to_wd.insert(dir.to_path_buf(), wd);
+        }
+    }
+
+    fn prime_existing_file(&mut self, path: &Path) {
+        if self.files.contains_key(path) {
+            return;
+        }
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = BufReader::new(file);
+        let mut first_line = Vec::new();
+        let _ = reader.read_until(b'\n', &mut first_line);
+        let mut parser = CodexRolloutParser::default();
+        if first_line.last() == Some(&b'\n') {
+            let line = String::from_utf8_lossy(&first_line);
+            let _ = parser.feed_line(&line);
+        }
+        self.files.insert(
+            path.to_path_buf(),
+            RolloutFileState {
+                offset: len,
+                parser,
+            },
+        );
+    }
+
+    fn process_file_updates(&mut self, path: &Path, tx: &Sender<IpcRequest>) {
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if self.files.len() > 512 && !self.files.contains_key(path) {
+            let watched = &self.dir_to_wd;
+            self.files
+                .retain(|p, _| p.parent().is_some_and(|d| watched.contains_key(d)));
+        }
+        let state = self.files.entry(path.to_path_buf()).or_default();
+        if file_len < state.offset {
+            state.offset = 0;
+            state.parser = CodexRolloutParser::default();
+        }
+        if file_len == state.offset {
+            return;
+        }
+        if file.seek(SeekFrom::Start(state.offset)).is_err() {
+            return;
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                break;
+            };
+            if n == 0 || raw_line.last() != Some(&b'\n') {
+                // EOF or partial write without newline; keep offset unchanged until complete.
+                break;
+            }
+            state.offset += n as u64;
+            if n > 512 * 1024 {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            if let Some(ev) = state.parser.feed_line(&line) {
+                match ev {
+                    CodexRolloutEvent::Start { id, label, cwd } => {
+                        let _ = tx.send(IpcRequest::RolloutStart {
+                            id,
+                            label,
+                            source: "codex".to_string(),
+                            cwd,
+                        });
+                    }
+                    CodexRolloutEvent::StopIfActive { id, label, outcome } => {
+                        let _ = tx.send(IpcRequest::RolloutStopIfActive {
+                            id,
+                            label,
+                            source: "codex".to_string(),
+                            outcome,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_sessions_tree(&mut self, prime_only: bool, tx: &Sender<IpcRequest>) {
+        const DIR_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ONLYDIR;
+        const LEAF_MASK: u32 =
+            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY | libc::IN_ONLYDIR;
+
+        self.watch_dir(&self.codex_home.clone(), DIR_MASK);
+        if !self.sessions_dir.is_dir() {
+            return;
+        }
+        self.watch_dir(&self.sessions_dir.clone(), DIR_MASK);
+
+        let mut day_dirs = Vec::new();
+        let Ok(years) = fs::read_dir(&self.sessions_dir) else {
+            return;
+        };
+        for year_entry in years.flatten() {
+            let year_path = year_entry.path();
+            if !year_path.is_dir() {
+                continue;
+            }
+            self.watch_dir(&year_path, DIR_MASK);
+            let Ok(months) = fs::read_dir(&year_path) else {
+                continue;
+            };
+            for month_entry in months.flatten() {
+                let month_path = month_entry.path();
+                if !month_path.is_dir() {
+                    continue;
+                }
+                self.watch_dir(&month_path, DIR_MASK);
+                let Ok(days) = fs::read_dir(&month_path) else {
+                    continue;
+                };
+                for day_entry in days.flatten() {
+                    let day_path = day_entry.path();
+                    if day_path.is_dir() {
+                        day_dirs.push(day_path);
+                    }
+                }
+            }
+        }
+
+        // Keep newest 64 day directories watched so inotify watch counts stay bounded.
+        day_dirs.sort();
+        for day_path in day_dirs.into_iter().rev().take(64) {
+            self.watch_dir(&day_path, LEAF_MASK);
+            let Ok(entries) = fs::read_dir(&day_path) else {
+                continue;
+            };
+            for f in entries.flatten() {
+                let fpath = f.path();
+                if fpath.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    if prime_only {
+                        self.prime_existing_file(&fpath);
+                    } else {
+                        self.process_file_updates(&fpath, tx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_new_subdir(&mut self, dir: &Path, tx: &Sender<IpcRequest>) {
+        let Ok(rel) = dir.strip_prefix(&self.codex_home) else {
+            return;
+        };
+        let depth = rel.components().count();
+        if depth == 0 || depth > 4 {
+            return;
+        }
+        if depth == 1 && dir != self.sessions_dir {
+            return;
+        }
+        if depth > 1 && !dir.starts_with(&self.sessions_dir) {
+            return;
+        }
+
+        let mask = if depth == 4 {
+            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY | libc::IN_ONLYDIR
+        } else {
+            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ONLYDIR
+        };
+        self.watch_dir(dir, mask);
+
+        // Catch any children created in the race window between mkdir and inotify_add_watch.
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                self.handle_new_subdir(&p, tx);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                self.process_file_updates(&p, tx);
+            }
+        }
+    }
+}
+
+/// Starts a lightweight Linux `inotify` watcher on `$CODEX_HOME/sessions/` so `agentleman daemon`
+/// arms wake protection immediately on Codex `task_started` (~20ms after Enter) rather than
+/// losing the race against lid-close while Codex initializes Turn 1 before `UserPromptSubmit`.
+pub fn start_codex_rollout_watcher(
+    tx: Sender<IpcRequest>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let codex_home = env::var("CODEX_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".codex")))?;
+    if !codex_home.is_dir() {
+        return None;
+    }
+
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = InotifyFd(raw_fd);
+    let sessions_dir = codex_home.join("sessions");
+
+    thread::Builder::new()
+        .name("codex-rollout".to_string())
+        .spawn(move || {
+            let mut watcher = CodexRolloutWatcher {
+                fd,
+                codex_home,
+                sessions_dir,
+                wd_to_dir: HashMap::new(),
+                dir_to_wd: HashMap::new(),
+                files: HashMap::new(),
+            };
+            watcher.scan_sessions_tree(true, &tx);
+
+            let mut buf = [0u8; 16 * 1024];
+            let ev_size = std::mem::size_of::<libc::inotify_event>();
+
+            while !stop.load(Ordering::SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: watcher.fd.0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ret = unsafe { libc::poll(&mut pfd, 1, 500) };
+                if ret <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                    continue;
+                }
+
+                loop {
+                    let n = unsafe {
+                        libc::read(watcher.fd.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    let total = n as usize;
+                    let mut pos = 0usize;
+                    while pos + ev_size <= total {
+                        let ev = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(pos) as *const libc::inotify_event
+                            )
+                        };
+                        let name_len = ev.len as usize;
+                        let name_start = pos + ev_size;
+                        let next_pos = name_start.saturating_add(name_len);
+                        if next_pos > total {
+                            break;
+                        }
+                        pos = next_pos;
+
+                        if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                            watcher.scan_sessions_tree(false, &tx);
+                            continue;
+                        }
+                        if (ev.mask & libc::IN_IGNORED) != 0 {
+                            if let Some(removed) = watcher.wd_to_dir.remove(&ev.wd) {
+                                watcher.dir_to_wd.remove(&removed);
+                            }
+                            continue;
+                        }
+
+                        let name_bytes = &buf[name_start..name_start + name_len];
+                        let nul = name_bytes
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(name_bytes.len());
+                        if nul == 0 {
+                            continue;
+                        }
+                        let Ok(name_str) = std::str::from_utf8(&name_bytes[..nul]) else {
+                            continue;
+                        };
+                        let Some(parent_dir) = watcher.wd_to_dir.get(&ev.wd).cloned() else {
+                            continue;
+                        };
+                        let full_path = parent_dir.join(name_str);
+
+                        if (ev.mask & libc::IN_ISDIR) != 0 {
+                            watcher.handle_new_subdir(&full_path, &tx);
+                        } else if name_str.ends_with(".jsonl")
+                            && parent_dir.starts_with(&watcher.sessions_dir)
+                        {
+                            watcher.process_file_updates(&full_path, &tx);
+                        }
+                    }
+                }
+            }
+        })
+        .ok()
 }
 
 /// Handles audio cleanly on lid close:

@@ -149,6 +149,10 @@ impl Bookkeeper {
         self.active.len()
     }
 
+    pub fn is_active(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+    }
+
     pub fn is_safety_tripped(&self) -> bool {
         self.safety_tripped
     }
@@ -261,18 +265,20 @@ impl Bookkeeper {
             ),
         };
 
-        self.recent.push_front(FinishedAgent {
-            id: id.to_string(),
-            label: label.clone(),
-            source: source.clone(),
-            detail: resolved_detail.clone(),
-            kukka_pane: resolved_pane,
-            duration,
-            outcome,
-            finished_at: now,
-        });
-        while self.recent.len() > self.config.max_recent {
-            self.recent.pop_back();
+        if was_tracked || outcome != AgentOutcome::Canceled {
+            self.recent.push_front(FinishedAgent {
+                id: id.to_string(),
+                label: label.clone(),
+                source: source.clone(),
+                detail: resolved_detail.clone(),
+                kukka_pane: resolved_pane,
+                duration,
+                outcome,
+                finished_at: now,
+            });
+            while self.recent.len() > self.config.max_recent {
+                self.recent.pop_back();
+            }
         }
 
         let all_done_transition = was_tracked && remaining_active == 0;
@@ -1349,6 +1355,159 @@ pub fn codex_config_has_trusted_hooks(config_toml: &str, hooks_path: &Path) -> b
     config_toml.contains("trusted_hash") && config_toml.contains(path_str.as_ref())
 }
 
+/// Metadata parsed from line 0 (`session_meta`) of a Codex rollout JSONL file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRolloutMeta {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub label: String,
+    pub is_interactive_root: bool,
+}
+
+/// Lifecycle signals extracted from Codex rollout JSONL lines so `agentleman` can arm
+/// wake protection immediately on `task_started` (~20ms after Enter, before Codex's first-turn
+/// plugin/context initialization delays `UserPromptSubmit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexRolloutEvent {
+    Start {
+        id: String,
+        label: String,
+        cwd: Option<String>,
+    },
+    StopIfActive {
+        id: String,
+        label: String,
+        outcome: AgentOutcome,
+    },
+}
+
+/// Parses a Codex rollout `session_meta` line into `CodexRolloutMeta`, filtering out
+/// non-interactive `codex exec` runs, subagent threads, and internal helper threads.
+pub fn parse_codex_rollout_meta(line: &str) -> Option<CodexRolloutMeta> {
+    let parsed: Value = serde_json::from_str(line.trim()).ok()?;
+    if parsed.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = parsed.get("payload")?.as_object()?;
+    let session_id = payload
+        .get("session_id")
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .map(sanitize_field)
+        .filter(|s| !s.is_empty())?;
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let label = cwd
+        .as_deref()
+        .and_then(short_label_from_path)
+        .unwrap_or_else(|| "codex".to_string());
+
+    let thread_source_ok = match payload.get("thread_source").and_then(Value::as_str) {
+        Some(s) => s.eq_ignore_ascii_case("user"),
+        None => true,
+    };
+    let source_ok = match payload.get("source") {
+        Some(Value::String(s)) => {
+            !s.eq_ignore_ascii_case("exec") && !s.eq_ignore_ascii_case("mcp")
+        }
+        Some(Value::Object(_)) => false,
+        _ => true,
+    };
+    let originator_ok = match payload.get("originator").and_then(Value::as_str) {
+        Some(s) => !s.to_ascii_lowercase().starts_with("codex_exec"),
+        None => true,
+    };
+
+    Some(CodexRolloutMeta {
+        session_id,
+        cwd,
+        label,
+        is_interactive_root: thread_source_ok && source_ok && originator_ok,
+    })
+}
+
+/// Stateful per-file parser for Codex rollout JSONL lines.
+#[derive(Debug, Default, Clone)]
+pub struct CodexRolloutParser {
+    pub meta: Option<CodexRolloutMeta>,
+}
+
+impl CodexRolloutParser {
+    /// Feeds a single complete JSONL line from a rollout file and returns any lifecycle event.
+    pub fn feed_line(&mut self, line: &str) -> Option<CodexRolloutEvent> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.meta.is_none() && trimmed.contains("\"session_meta\"") {
+            if let Some(meta) = parse_codex_rollout_meta(trimmed) {
+                self.meta = Some(meta);
+                return None;
+            }
+        }
+        let meta = self.meta.as_ref()?;
+        if !meta.is_interactive_root {
+            return None;
+        }
+
+        // Fast-path filter before JSON parsing to avoid deserializing high-volume token/item lines.
+        if !trimmed.contains("\"event_msg\"") {
+            return None;
+        }
+        if !trimmed.contains("\"task_started\"")
+            && !trimmed.contains("\"task_complete\"")
+            && !trimmed.contains("\"turn_aborted\"")
+        {
+            return None;
+        }
+
+        let parsed: Value = serde_json::from_str(trimmed).ok()?;
+        if parsed.get("type").and_then(Value::as_str) != Some("event_msg") {
+            return None;
+        }
+        let payload = parsed.get("payload")?.as_object()?;
+        let event_type = payload.get("type").and_then(Value::as_str)?;
+
+        match event_type {
+            "task_started" => {
+                if let Some(attr) = payload.get("turn_attribution").and_then(Value::as_object) {
+                    if attr
+                        .get("parent_turn_id")
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        return None;
+                    }
+                    if let Some(trigger) = attr.get("turn_trigger").and_then(Value::as_str) {
+                        if !trigger.eq_ignore_ascii_case("user") {
+                            return None;
+                        }
+                    }
+                }
+                Some(CodexRolloutEvent::Start {
+                    id: meta.session_id.clone(),
+                    label: meta.label.clone(),
+                    cwd: meta.cwd.clone(),
+                })
+            }
+            "task_complete" => Some(CodexRolloutEvent::StopIfActive {
+                id: meta.session_id.clone(),
+                label: meta.label.clone(),
+                outcome: AgentOutcome::Done,
+            }),
+            "turn_aborted" => Some(CodexRolloutEvent::StopIfActive {
+                id: meta.session_id.clone(),
+                label: meta.label.clone(),
+                outcome: AgentOutcome::Canceled,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Generates the systemd user service unit file for `agentleman daemon`.
 pub fn render_systemd_unit(binary_path: &str) -> String {
     format!(
@@ -2373,5 +2532,82 @@ mod tests {
             "model = \"gpt-6.2-astra\"\n",
             Path::new("/home/u/.codex/hooks.json")
         ));
+    }
+
+    #[test]
+    fn codex_rollout_parser_arms_interactive_root_turns_and_ignores_exec_and_subagents() {
+        // Interactive TUI session
+        let mut p = CodexRolloutParser::default();
+        let meta_line = r#"{"timestamp":"2026-12-07T07:00:09.075Z","type":"session_meta","payload":{"session_id":"01a24f4d-182e","cwd":"/home/mpa/Projects/agentleman","originator":"codex-tui","source":"vscode","thread_source":"user"}}"#;
+        assert_eq!(p.feed_line(meta_line), None);
+        assert!(p.meta.as_ref().unwrap().is_interactive_root);
+
+        let task_start = r#"{"timestamp":"2026-12-07T07:00:09.076Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_id":"t1","turn_trigger":"user","parent_turn_id":null}}}"#;
+        assert_eq!(
+            p.feed_line(task_start),
+            Some(CodexRolloutEvent::Start {
+                id: "01a24f4d-182e".into(),
+                label: "agentleman".into(),
+                cwd: Some("/home/mpa/Projects/agentleman".into()),
+            })
+        );
+
+        // High-volume non-lifecycle lines are ignored
+        let token_line = r#"{"type":"event_msg","payload":{"type":"token_count","info":{}}}"#;
+        assert_eq!(p.feed_line(token_line), None);
+
+        let abort_line = r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
+        assert_eq!(
+            p.feed_line(abort_line),
+            Some(CodexRolloutEvent::StopIfActive {
+                id: "01a24f4d-182e".into(),
+                label: "agentleman".into(),
+                outcome: AgentOutcome::Canceled,
+            })
+        );
+
+        let done_line = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#;
+        assert_eq!(
+            p.feed_line(done_line),
+            Some(CodexRolloutEvent::StopIfActive {
+                id: "01a24f4d-182e".into(),
+                label: "agentleman".into(),
+                outcome: AgentOutcome::Done,
+            })
+        );
+
+        // Non-interactive codex exec must be ignored
+        let mut p_exec = CodexRolloutParser::default();
+        let exec_meta = r#"{"type":"session_meta","payload":{"session_id":"exec-1","cwd":"/home/mpa/ohtu","originator":"codex_exec","source":"exec","thread_source":"user"}}"#;
+        p_exec.feed_line(exec_meta);
+        assert!(!p_exec.meta.as_ref().unwrap().is_interactive_root);
+        assert_eq!(p_exec.feed_line(task_start), None);
+
+        // Codex subagent thread must be ignored
+        let mut p_sub = CodexRolloutParser::default();
+        let sub_meta = r#"{"type":"session_meta","payload":{"session_id":"sub-1","cwd":"/home/mpa/ohtu","originator":"codex-tui","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p1"}}},"thread_source":"subagent"}}"#;
+        p_sub.feed_line(sub_meta);
+        assert!(!p_sub.meta.as_ref().unwrap().is_interactive_root);
+        assert_eq!(p_sub.feed_line(task_start), None);
+
+        // Child/non-user turn attribution inside root session must be ignored
+        let child_start = r#"{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_id":"t2","turn_trigger":"subagent","parent_turn_id":"t1"}}}"#;
+        assert_eq!(p.feed_line(child_start), None);
+
+        // Duplicate canceled stop when untracked must not pollute recent history
+        let mut bk = test_bookkeeper();
+        let eff = bk.on_stop(
+            Duration::from_secs(5),
+            "already-stopped",
+            "agentleman",
+            "codex",
+            None,
+            None,
+            AgentOutcome::Canceled,
+            false,
+        );
+        assert!(!eff.was_tracked);
+        assert_eq!(eff.sound, None);
+        assert!(bk.recent_finished().is_empty());
     }
 }

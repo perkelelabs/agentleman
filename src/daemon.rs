@@ -57,6 +57,9 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         cfg.bookkeeping.agent_ttl.as_secs()
     );
 
+    let rollout_watcher =
+        platform::start_codex_rollout_watcher(server.sender(), Arc::clone(&stop_flag));
+
     let started = Instant::now();
     let mut bookkeeper = Bookkeeper::new(cfg.bookkeeping);
     let mut guard: Option<WakeGuard> = None;
@@ -403,6 +406,140 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &mut last_sensor_check,
                             );
                         }
+                        IpcRequest::RolloutStart {
+                            id,
+                            label,
+                            source,
+                            cwd,
+                        } => {
+                            if bookkeeper.is_active(&id) {
+                                continue;
+                            }
+                            let (pane, ignored) = cwd
+                                .as_deref()
+                                .map(platform::inspect_codex_tui_for_cwd)
+                                .unwrap_or((None, false));
+                            if ignored {
+                                continue;
+                            }
+                            let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                            let eff = bookkeeper.on_start(
+                                now,
+                                id.clone(),
+                                label.clone(),
+                                source.clone(),
+                                None,
+                                pane,
+                                None,
+                                lid_closed,
+                            );
+                            if eff.is_new {
+                                eprintln!(
+                                    "[agentleman-daemon] start  [{source}] {label} ({id}, early) -> {} active",
+                                    eff.active_count
+                                );
+                                let nid = notification_id(&id);
+                                thread::spawn(move || {
+                                    platform::dismiss_kukka_notification(&nid);
+                                });
+                            }
+                            if eff.canceled_idle_countdown {
+                                eprintln!(
+                                    "[agentleman-daemon] idle suspend countdown canceled by new agent"
+                                );
+                            }
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
+                        IpcRequest::RolloutStopIfActive {
+                            id,
+                            label,
+                            source,
+                            outcome,
+                        } => {
+                            if !bookkeeper.is_active(&id) {
+                                continue;
+                            }
+                            let lid_closed = platform::read_lid_closed().unwrap_or(false);
+                            let eff = bookkeeper.on_stop(
+                                now, &id, &label, &source, None, None, outcome, lid_closed,
+                            );
+                            let dur_txt = eff
+                                .duration
+                                .map(|d| format!(" ({})", format_duration(d)))
+                                .unwrap_or_default();
+                            eprintln!(
+                                "[agentleman-daemon] stop   [{}] {} ({id}, rollout) {}{dur_txt} -> {} active",
+                                eff.source,
+                                eff.label,
+                                outcome.as_str(),
+                                eff.remaining_active
+                            );
+
+                            if !cfg.no_beep {
+                                if let Some(sound) = eff.sound {
+                                    let force_unmute = lid_closed;
+                                    thread::spawn(move || {
+                                        platform::play_sound_ex(sound, force_unmute);
+                                    });
+                                }
+                            }
+
+                            if outcome != AgentOutcome::Canceled {
+                                let suspend_secs = if eff.started_idle_countdown {
+                                    Some(cfg.bookkeeping.idle_grace.as_secs())
+                                } else {
+                                    None
+                                };
+                                let (title, body) = format_stop_notification(
+                                    &eff.label,
+                                    &eff.source,
+                                    outcome,
+                                    eff.duration,
+                                    eff.detail.as_deref(),
+                                    eff.remaining_active,
+                                    suspend_secs,
+                                );
+                                let nid = notification_id(&id);
+                                let pane = eff.kukka_pane;
+                                thread::spawn(move || {
+                                    if let Some(pane_id) = pane {
+                                        if platform::notify_kukka_pane(&nid, pane_id, &title, &body)
+                                            .is_ok()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    platform::notify(&title, &body, false);
+                                });
+                            }
+
+                            if eff.started_idle_countdown {
+                                eprintln!(
+                                    "[agentleman-daemon] all agents finished while lid is closed; suspending in {}s",
+                                    cfg.bookkeeping.idle_grace.as_secs()
+                                );
+                            }
+
+                            sync_guard(
+                                &bookkeeper,
+                                manual_holders,
+                                &mut guard,
+                                &mut guard_state,
+                                &mut net_probe,
+                                &mut active_session,
+                                &mut session_counter,
+                                &mut last_sensor_check,
+                            );
+                        }
                     }
                 }
             }
@@ -603,6 +740,10 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         }
     }
 
+    stop_flag.store(true, Ordering::SeqCst);
+    if let Some(h) = rollout_watcher {
+        let _ = h.join();
+    }
     disarm(
         &mut guard,
         &mut net_probe,

@@ -63,14 +63,31 @@ pub enum IpcRequest {
     ManualHoldReleased {
         pid: Option<u32>,
     },
+    RolloutStart {
+        id: String,
+        label: String,
+        source: String,
+        cwd: Option<String>,
+    },
+    RolloutStopIfActive {
+        id: String,
+        label: String,
+        source: String,
+        outcome: AgentOutcome,
+    },
 }
 
 pub struct IpcServer {
     path: PathBuf,
+    tx: Sender<IpcRequest>,
     pub rx: Receiver<IpcRequest>,
 }
 
 impl IpcServer {
+    pub fn sender(&self) -> Sender<IpcRequest> {
+        self.tx.clone()
+    }
+
     pub fn bind(path: PathBuf) -> Result<Self, String> {
         if path.exists() {
             // Check if another daemon is already listening on this socket
@@ -92,6 +109,7 @@ impl IpcServer {
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
 
         let (tx, rx) = mpsc::channel();
+        let accept_tx = tx.clone();
         let accept_path = path.clone();
         thread::Builder::new()
             .name("ipc-accept".to_string())
@@ -100,7 +118,7 @@ impl IpcServer {
                     let Ok(stream) = incoming else {
                         continue;
                     };
-                    let tx_conn = tx.clone();
+                    let tx_conn = accept_tx.clone();
                     let _ = thread::Builder::new()
                         .name("ipc-client".to_string())
                         .spawn(move || handle_client(stream, tx_conn));
@@ -109,7 +127,7 @@ impl IpcServer {
             })
             .map_err(|e| format!("failed to spawn IPC listener thread: {e}"))?;
 
-        Ok(Self { path, rx })
+        Ok(Self { path, tx, rx })
     }
 }
 
