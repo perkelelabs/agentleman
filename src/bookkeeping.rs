@@ -680,10 +680,18 @@ pub fn hook_stdout_response(event: HookEvent, source: &str) -> &'static str {
 pub struct HookHostProcess {
     /// Process ID of the hosting agent process (`agy`, `claude`, `codex`), if found.
     pub pid: Option<u32>,
+    /// Process group ID of the hosting agent process (Linux `/proc/<pid>/stat`), if found.
+    pub pgrp: Option<u32>,
+    /// Controlling terminal foreground process group ID (Linux `/proc/<pid>/stat`), if found.
+    pub tpgid: Option<i32>,
     /// Canonical agent CLI name (`"agy"`, `"claude"`, or `"codex"`), if found.
     pub name: Option<String>,
     /// Full argv of the hosting agent process.
     pub args: Vec<String>,
+    /// `KUKKA_PANE` from the hosting agent process environment, if present.
+    pub kukka_pane: Option<u64>,
+    /// `KUKKA_SOCKET` from the hosting agent process environment, if present.
+    pub kukka_socket: Option<PathBuf>,
     /// Whether the hosting agent process has a controlling terminal (`tty_nr != 0`).
     pub has_tty: Option<bool>,
     /// Whether another agent CLI process exists higher up in the ancestor chain
@@ -695,6 +703,21 @@ pub struct HookHostProcess {
     /// Explicit opt-out/opt-in found in the hosting process environ (fallback if hook env was scrubbed).
     pub host_ignore_env: bool,
     pub host_force_env: bool,
+}
+
+/// Matched interactive Codex TUI metadata for a workspace directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexTuiMatch {
+    /// Unique Kukka pane ID when every matching interactive Codex TUI agrees on one pane.
+    pub kukka_pane: Option<u64>,
+    /// `KUKKA_SOCKET` read from the matched Codex TUI process environment, if present.
+    pub kukka_socket: Option<PathBuf>,
+    /// Process / foreground pgrp ID to bind Kukka's restore override to.
+    pub owner_pid: Option<u32>,
+    /// Full argv of the matched interactive Codex TUI process.
+    pub args: Vec<String>,
+    /// `true` when at least one matching interactive Codex TUI existed and all were ignored.
+    pub all_ignored: bool,
 }
 
 /// Pure environment + ancestor-process inputs used to distinguish interactive user agent
@@ -728,6 +751,7 @@ pub fn parse_env_truthy(val: Option<&str>) -> bool {
 
 /// Parses `(ppid, tty_nr)` from Linux `/proc/<pid>/stat`, safely handling process names
 /// that contain spaces or parentheses.
+#[cfg(test)]
 pub fn parse_proc_stat_ppid_tty(stat: &str) -> Option<(u32, i32)> {
     let close = stat.rfind(')')?;
     let rest = stat.get(close + 1..)?;
@@ -738,6 +762,32 @@ pub fn parse_proc_stat_ppid_tty(stat: &str) -> Option<(u32, i32)> {
     let _session = fields.next()?;
     let tty_nr: i32 = fields.next()?.parse().ok()?;
     Some((ppid, tty_nr))
+}
+
+/// Parses `(ppid, pgrp, tty_nr, tpgid)` from Linux `/proc/<pid>/stat`, safely handling
+/// process names that contain spaces or parentheses.
+pub fn parse_proc_stat_ids(stat: &str) -> Option<(u32, u32, i32, i32)> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?;
+    let mut fields = rest.split_ascii_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let pgrp: u32 = fields.next()?.parse().ok()?;
+    let _session = fields.next()?;
+    let tty_nr: i32 = fields.next()?.parse().ok()?;
+    let tpgid: i32 = fields.next()?.parse().ok()?;
+    Some((ppid, pgrp, tty_nr, tpgid))
+}
+
+/// Chooses the process ID to pass as `--pid` to Kukka's `set-restore-command`.
+/// When the process belongs to the controlling terminal's foreground process group,
+/// its `pgrp` matches `tcgetpgrp` (handling both direct launches and shell wrapper scripts);
+/// otherwise falls back to `pid`.
+pub fn kukka_restore_owner_pid(pid: u32, pgrp: Option<u32>, tpgid: Option<i32>) -> u32 {
+    match (pgrp, tpgid) {
+        (Some(pg), Some(tpg)) if pg > 0 && tpg > 0 && i64::from(pg) == i64::from(tpg) => pg,
+        _ => pid,
+    }
 }
 
 /// Parses NUL-separated `/proc/<pid>/cmdline` bytes into argv strings, trimming all
@@ -1046,6 +1096,259 @@ pub fn is_non_interactive_agent_args_for(agent_name: Option<&str>, args: &[Strin
         i += 1;
     }
     false
+}
+
+fn is_valid_resume_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && !session_id.starts_with('-')
+        && !session_id.ends_with("-default")
+        && !session_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn preserved_program_name(host_args: &[String], expected_base: &str) -> String {
+    let start = cli_args_start_index(host_args);
+    if start == 1
+        && let Some(first) = host_args.first()
+        && path_basename(first) == Some(expected_base)
+        && (!first.contains('/') || first.starts_with('/'))
+    {
+        return first.clone();
+    }
+    expected_base.to_string()
+}
+
+fn is_known_claude_boolean_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--dangerously-skip-permissions"
+            | "--allow-dangerously-skip-permissions"
+            | "--verbose"
+            | "--debug"
+            | "--ide"
+            | "--chrome"
+            | "--no-chrome"
+            | "--bare"
+            | "--strict-mcp-config"
+            | "--no-session-persistence"
+            | "--disable-slash-commands"
+            | "--allow-remote"
+            | "--remote-control"
+    )
+}
+
+fn is_claude_variadic_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--add-dir" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
+            | "--disallowed-tools" | "--mcp-config" | "--plugin-dir" | "--betas"
+    )
+}
+
+/// Builds the argv that Kukka should run after a reboot/crash to resume an interactive
+/// `agy`, `claude`, or `codex` session in its pane, preserving user flags while replacing
+/// any prior `--resume` / `resume` target and stripping one-shot initial prompts.
+pub fn build_agent_restore_command(
+    source: &str,
+    session_id: &str,
+    host_args: &[String],
+) -> Option<Vec<String>> {
+    let sid = session_id.trim();
+    if !is_valid_resume_session_id(sid) {
+        return None;
+    }
+
+    match source {
+        "agy" => {
+            if is_non_interactive_agent_args_for(Some("agy"), host_args) {
+                return None;
+            }
+            let start = cli_args_start_index(host_args);
+            let mut out = vec![preserved_program_name(host_args, "agy")];
+            let mut i = start;
+            while i < host_args.len() {
+                let arg = host_args[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-c" | "--continue" | "--new-project") {
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "-r" | "--resume" | "--conversation") {
+                    if host_args
+                        .get(i + 1)
+                        .is_some_and(|next| !next.starts_with('-'))
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with("-r=")
+                    || arg.starts_with("--resume=")
+                    || arg.starts_with("--conversation=")
+                {
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "-i" | "--prompt-interactive") {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("-i=") || arg.starts_with("--prompt-interactive=") {
+                    i += 1;
+                    continue;
+                }
+                out.push(host_args[i].clone());
+                i += 1;
+            }
+            out.push("--resume".to_string());
+            out.push(sid.to_string());
+            Some(out)
+        }
+        "claude" => {
+            if is_non_interactive_agent_args_for(Some("claude"), host_args) {
+                return None;
+            }
+            let start = cli_args_start_index(host_args);
+            let mut out = vec![preserved_program_name(host_args, "claude")];
+            let mut i = start;
+            let mut expect_flag_value = false;
+            let mut in_variadic_flag = false;
+            while i < host_args.len() {
+                let arg = host_args[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-c" | "--continue" | "--fork-session") {
+                    expect_flag_value = false;
+                    in_variadic_flag = false;
+                    i += 1;
+                    continue;
+                }
+                if matches!(arg, "-r" | "--resume") {
+                    expect_flag_value = false;
+                    in_variadic_flag = false;
+                    if host_args
+                        .get(i + 1)
+                        .is_some_and(|next| !next.starts_with('-'))
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg == "--session-id" {
+                    expect_flag_value = false;
+                    in_variadic_flag = false;
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with("-r=")
+                    || arg.starts_with("--resume=")
+                    || arg.starts_with("--session-id=")
+                {
+                    expect_flag_value = false;
+                    in_variadic_flag = false;
+                    i += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    out.push(host_args[i].clone());
+                    in_variadic_flag = is_claude_variadic_flag(arg);
+                    expect_flag_value = !in_variadic_flag
+                        && !arg.contains('=')
+                        && !is_known_claude_boolean_flag(arg);
+                    i += 1;
+                    continue;
+                }
+                if expect_flag_value {
+                    out.push(host_args[i].clone());
+                    expect_flag_value = false;
+                    i += 1;
+                    continue;
+                }
+                if in_variadic_flag {
+                    out.push(host_args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                // Drop bare positional initial prompt so reboot does not re-send it.
+                i += 1;
+            }
+            out.push("--resume".to_string());
+            out.push(sid.to_string());
+            Some(out)
+        }
+        "codex" => {
+            if is_codex_app_server_args(host_args)
+                || is_non_interactive_agent_args_for(Some("codex"), host_args)
+            {
+                return None;
+            }
+            let start = cli_args_start_index(host_args);
+            let mut out = vec![preserved_program_name(host_args, "codex")];
+            let mut i = start;
+            let mut in_resume_subcmd = false;
+            let mut expect_flag_value = false;
+            while i < host_args.len() {
+                let arg = host_args[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if codex_flag_takes_required_value(arg) {
+                    out.push(host_args[i].clone());
+                    if let Some(val) = host_args.get(i + 1) {
+                        out.push(val.clone());
+                    }
+                    expect_flag_value = false;
+                    i += 2;
+                    continue;
+                }
+                if in_resume_subcmd && matches!(arg, "--last" | "--all") {
+                    expect_flag_value = false;
+                    i += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    out.push(host_args[i].clone());
+                    let is_bool = matches!(
+                        arg,
+                        "--dangerously-bypass-approvals-and-sandbox"
+                            | "--full-auto"
+                            | "--search"
+                            | "--oss"
+                            | "--no-alt-screen"
+                            | "--skip-git-repo-check"
+                    ) || arg.contains('=');
+                    expect_flag_value = !is_bool;
+                    i += 1;
+                    continue;
+                }
+                if expect_flag_value {
+                    out.push(host_args[i].clone());
+                    expect_flag_value = false;
+                    i += 1;
+                    continue;
+                }
+                if !in_resume_subcmd && matches!(arg, "resume" | "fork") {
+                    in_resume_subcmd = true;
+                    i += 1;
+                    continue;
+                }
+                // Skip old session id or positional initial prompt.
+                i += 1;
+            }
+            out.push("resume".to_string());
+            out.push(sid.to_string());
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Convenience wrapper over `is_non_interactive_agent_args_for` inferring agent name from `args`.
@@ -2609,5 +2912,141 @@ mod tests {
         assert!(!eff.was_tracked);
         assert_eq!(eff.sound, None);
         assert!(bk.recent_finished().is_empty());
+    }
+
+    #[test]
+    fn build_agent_restore_command_formats_agy_claude_and_codex() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // agy preserves flags, replaces old --resume/-c, drops -i prompt
+        assert_eq!(
+            build_agent_restore_command(
+                "agy",
+                "1a701133-fb1d-41aa-be44-a6c4d4643dbf",
+                &s(&[
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "--model",
+                    "gemini-3",
+                    "-i",
+                    "initial prompt",
+                    "--resume",
+                    "old-id",
+                ]),
+            ),
+            Some(s(&[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-3",
+                "--resume",
+                "1a701133-fb1d-41aa-be44-a6c4d4643dbf",
+            ]))
+        );
+
+        // agy works with empty host_args (e.g. macOS fallback)
+        assert_eq!(
+            build_agent_restore_command("agy", "sess-1", &[]),
+            Some(s(&["agy", "--resume", "sess-1"]))
+        );
+
+        // claude handles node-wrapped invocation, strips positional prompt, --continue, --fork-session,
+        // and preserves unknown value-taking flags and variadic flags
+        assert_eq!(
+            build_agent_restore_command(
+                "claude",
+                "claude-uuid-1",
+                &s(&[
+                    "node",
+                    "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                    "--dangerously-skip-permissions",
+                    "--fork-session",
+                    "--future-opt",
+                    "val1",
+                    "--add-dir",
+                    "/dir1",
+                    "/dir2",
+                    "--continue",
+                    "refactor auth",
+                ]),
+            ),
+            Some(s(&[
+                "claude",
+                "--dangerously-skip-permissions",
+                "--future-opt",
+                "val1",
+                "--add-dir",
+                "/dir1",
+                "/dir2",
+                "--resume",
+                "claude-uuid-1",
+            ]))
+        );
+
+        // Relative argv[0] falls back to bare binary name
+        assert_eq!(
+            build_agent_restore_command("agy", "sess-2", &s(&["./agy", "--sandbox"])),
+            Some(s(&["agy", "--sandbox", "--resume", "sess-2"]))
+        );
+
+        // codex preserves global flags, replaces old resume/fork target and strips prompt
+        assert_eq!(
+            build_agent_restore_command(
+                "codex",
+                "01a24c51-b68e-7752-8be1-0e531a90d239",
+                &s(&[
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "-m",
+                    "o3",
+                    "resume",
+                    "old-thread",
+                    "--last",
+                ]),
+            ),
+            Some(s(&[
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-m",
+                "o3",
+                "resume",
+                "01a24c51-b68e-7752-8be1-0e531a90d239",
+            ]))
+        );
+
+        // Non-interactive commands and fallback/invalid session IDs return None
+        assert_eq!(
+            build_agent_restore_command("agy", "agy-default", &s(&["agy"])),
+            None
+        );
+        assert_eq!(
+            build_agent_restore_command("agy", "sess-1", &s(&["agy", "-p", "hi"])),
+            None
+        );
+        assert_eq!(
+            build_agent_restore_command("codex", "sess-1", &s(&["codex", "exec", "hi"])),
+            None
+        );
+        assert_eq!(
+            build_agent_restore_command("codex", "sess-1", &s(&["codex", "app-server"])),
+            None
+        );
+        assert_eq!(
+            build_agent_restore_command("agy", "-bad", &s(&["agy"])),
+            None
+        );
+        assert_eq!(
+            build_agent_restore_command("agent", "sess-1", &s(&["agy"])),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_proc_stat_ids_and_owner_pid_match_foreground_pgrp() {
+        let stat = "101 (agy) S 100 100 50 34816 100 4194304 0";
+        assert_eq!(parse_proc_stat_ids(stat), Some((100, 100, 34816, 100)));
+        assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(100)), 100);
+        assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(50)), 101);
+        assert_eq!(kukka_restore_owner_pid(101, None, None), 101);
     }
 }

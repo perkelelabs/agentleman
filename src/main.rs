@@ -19,11 +19,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use bookkeeping::{
     AgentOutcome, BookkeeperConfig, HookAction, HookEnvContext, HookEvent, HookFilterDecision,
-    codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
-    is_codex_app_server_args, merge_agy_hooks_json, merge_claude_settings_json,
-    merge_codex_hooks_json, parse_env_truthy, parse_hook_payload, payload_is_subagent,
-    remove_agy_hooks_json, remove_claude_settings_json, remove_codex_hooks_json,
-    render_systemd_unit, should_track_hook,
+    build_agent_restore_command, codex_config_has_trusted_hooks, extract_hook_cwd,
+    hook_stdout_response, is_codex_app_server_args, kukka_restore_owner_pid,
+    merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
+    parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
+    remove_codex_hooks_json, render_systemd_unit, should_track_hook,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
@@ -1652,12 +1652,67 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
 
     let is_codex_app_server = hook_ctx.host.name.as_deref() == Some("codex")
         && is_codex_app_server_args(&hook_ctx.host.args);
+    let codex_tui = is_codex_app_server
+        .then(|| extract_hook_cwd(&raw).map(|cwd| platform::inspect_codex_tui_for_cwd(&cwd)))
+        .flatten();
     let pane = if is_codex_app_server {
-        extract_hook_cwd(&raw).and_then(|cwd| platform::find_codex_tui_kukka_pane(&cwd))
+        codex_tui.as_ref().and_then(|t| t.kukka_pane)
     } else {
-        detect_kukka_pane()
+        detect_kukka_pane().or(hook_ctx.host.kukka_pane)
+    };
+    let kukka_socket = if is_codex_app_server {
+        codex_tui.as_ref().and_then(|t| t.kukka_socket.clone())
+    } else {
+        env::var("KUKKA_SOCKET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| hook_ctx.host.kukka_socket.clone())
     };
     let host_pid = hook_ctx.host.pid;
+    let restore_owner_pid = if is_codex_app_server {
+        codex_tui.as_ref().and_then(|t| t.owner_pid)
+    } else {
+        hook_ctx
+            .host
+            .pid
+            .map(|pid| kukka_restore_owner_pid(pid, hook_ctx.host.pgrp, hook_ctx.host.tpgid))
+    };
+    let restore_host_args: &[String] = if is_codex_app_server {
+        codex_tui.as_ref().map_or(&[], |t| t.args.as_slice())
+    } else {
+        &hook_ctx.host.args
+    };
+
+    let (action_id, action_source) = match &action {
+        HookAction::Start { id, source, .. }
+        | HookAction::KeepAlive { id, source, .. }
+        | HookAction::Stop { id, source, .. } => (id.as_str(), source.as_str()),
+    };
+    let can_set_restore = if is_codex_app_server {
+        codex_tui
+            .as_ref()
+            .is_some_and(|t| !t.all_ignored && t.owner_pid.is_some())
+    } else {
+        true
+    };
+    if can_set_restore
+        && let Some(pane_id) = pane
+        && let Some(restore_cmd) =
+            build_agent_restore_command(action_source, action_id, restore_host_args)
+    {
+        if let Err(err) = ipc::send_kukka_set_restore_command(
+            kukka_socket.as_deref(),
+            pane_id,
+            restore_owner_pid,
+            &restore_cmd,
+            Duration::from_millis(150),
+        ) && parse_env_truthy(env::var("AGENTLEMAN_DEBUG").ok().as_deref())
+        {
+            eprintln!("[agentleman-hook] kukka set-restore-command skipped: {err}");
+        }
+    }
 
     match action {
         HookAction::Start {

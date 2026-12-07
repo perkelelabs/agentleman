@@ -9,7 +9,8 @@ use serde_json::json;
 
 use crate::NetProbeGuard;
 use crate::bookkeeping::{
-    AgentOutcome, Bookkeeper, BookkeeperConfig, format_stop_notification, notification_id,
+    AgentOutcome, Bookkeeper, BookkeeperConfig, build_agent_restore_command,
+    format_stop_notification, notification_id,
 };
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
@@ -415,13 +416,30 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             if bookkeeper.is_active(&id) {
                                 continue;
                             }
-                            let (pane, ignored) = cwd
+                            let tui = cwd
                                 .as_deref()
                                 .map(platform::inspect_codex_tui_for_cwd)
-                                .unwrap_or((None, false));
-                            if ignored {
+                                .unwrap_or_default();
+                            if tui.all_ignored {
                                 continue;
                             }
+                            if let Some(pane_id) = tui.kukka_pane
+                                && let Some(owner_pid) = tui.owner_pid
+                                && let Some(restore_cmd) =
+                                    build_agent_restore_command(&source, &id, &tui.args)
+                            {
+                                let sock = tui.kukka_socket.clone();
+                                thread::spawn(move || {
+                                    let _ = crate::ipc::send_kukka_set_restore_command(
+                                        sock.as_deref(),
+                                        pane_id,
+                                        Some(owner_pid),
+                                        &restore_cmd,
+                                        Duration::from_millis(150),
+                                    );
+                                });
+                            }
+                            let pane = tui.kukka_pane;
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_start(
                                 now,

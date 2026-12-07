@@ -18,10 +18,10 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::bookkeeping::{
-    CodexRolloutEvent, CodexRolloutParser, HookHostProcess, classify_agent_cli_process,
-    codex_effective_cwd, is_codex_app_server_args, is_non_interactive_agent_args_for,
-    lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ppid_tty,
-    select_unique_kukka_pane,
+    CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
+    classify_agent_cli_process, codex_effective_cwd, is_codex_app_server_args,
+    is_non_interactive_agent_args_for, kukka_restore_owner_pid, lookup_proc_environ,
+    parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids, select_unique_kukka_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::ipc::IpcRequest;
@@ -1819,7 +1819,7 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
         let Ok(stat) = fs::read_to_string(format!("{proc_dir}/stat")) else {
             break;
         };
-        let Some((ppid, tty_nr)) = parse_proc_stat_ppid_tty(&stat) else {
+        let Some((ppid, pgrp, tty_nr, tpgid)) = parse_proc_stat_ids(&stat) else {
             break;
         };
         let comm = fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
@@ -1831,8 +1831,16 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
             if host.pid.is_none() {
                 let environ = fs::read(format!("{proc_dir}/environ")).unwrap_or_default();
                 host.pid = Some(pid);
+                host.pgrp = Some(pgrp);
+                host.tpgid = Some(tpgid);
                 host.name = Some(agent_name.to_string());
                 host.args = args;
+                host.kukka_pane = lookup_proc_environ(&environ, "KUKKA_PANE")
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                host.kukka_socket = lookup_proc_environ(&environ, "KUKKA_SOCKET")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
                 host.has_tty = Some(tty_nr != 0);
                 host.host_nested_delegate_env =
                     parse_env_truthy(lookup_proc_environ(&environ, "AGY_NESTED_DELEGATE"));
@@ -1862,17 +1870,24 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     host
 }
 
-/// Inspects interactive `codex` TUI processes matching `target_cwd` and returns
-/// `(unique_kukka_pane, all_matching_ignored)`.
-pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> (Option<u64>, bool) {
+/// Inspects interactive `codex` TUI processes matching `target_cwd` and returns their
+/// unique Kukka pane, owning PID, argv, socket, and ignore state.
+pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
     let target_path = Path::new(target_cwd.trim());
     if target_path.as_os_str().is_empty() {
-        return (None, false);
+        return CodexTuiMatch::default();
     }
     let target_canon = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
     let Ok(entries) = fs::read_dir("/proc") else {
-        return (None, false);
+        return CodexTuiMatch::default();
     };
+
+    struct Candidate {
+        pane: Option<u64>,
+        socket: Option<PathBuf>,
+        owner_pid: u32,
+        args: Vec<String>,
+    }
 
     let mut candidates = Vec::new();
     let mut ignored_flags = Vec::new();
@@ -1884,6 +1899,9 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> (Option<u64>, bool) {
         if !name_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
         let proc_dir = entry.path();
         let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
             continue;
@@ -1894,7 +1912,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> (Option<u64>, bool) {
         let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
             continue;
         };
-        let Some((_, tty_nr)) = parse_proc_stat_ppid_tty(&stat) else {
+        let Some((_, pgrp, tty_nr, tpgid)) = parse_proc_stat_ids(&stat) else {
             continue;
         };
         if tty_nr == 0 {
@@ -1923,21 +1941,39 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> (Option<u64>, bool) {
         let env_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
         let pane = lookup_proc_environ(&env_bytes, "KUKKA_PANE")
             .and_then(|s| s.trim().parse::<u64>().ok());
+        let socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let ignored = parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_IGNORE"))
             || parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_DISABLE"));
-        candidates.push(pane);
+        candidates.push(Candidate {
+            pane,
+            socket,
+            owner_pid: kukka_restore_owner_pid(pid, Some(pgrp), Some(tpgid)),
+            args,
+        });
         ignored_flags.push(ignored);
     }
 
     let all_ignored = !ignored_flags.is_empty() && ignored_flags.iter().all(|&v| v);
-    (select_unique_kukka_pane(&candidates), all_ignored)
-}
-
-/// Finds the Kukka pane ID of an interactive `codex` TUI whose workspace matches `target_cwd`.
-/// Used when Codex executes hooks inside its shared background `codex app-server` daemon, whose
-/// own inherited `KUKKA_PANE` belongs to whichever terminal originally spawned the daemon.
-pub fn find_codex_tui_kukka_pane(target_cwd: &str) -> Option<u64> {
-    inspect_codex_tui_for_cwd(target_cwd).0
+    let pane_candidates: Vec<Option<u64>> = candidates.iter().map(|c| c.pane).collect();
+    let unique_pane = select_unique_kukka_pane(&pane_candidates);
+    let matched = unique_pane.and_then(|_| (candidates.len() == 1).then(|| candidates.remove(0)));
+    match matched {
+        Some(c) => CodexTuiMatch {
+            kukka_pane: unique_pane,
+            kukka_socket: c.socket,
+            owner_pid: Some(c.owner_pid),
+            args: c.args,
+            all_ignored,
+        },
+        None => CodexTuiMatch {
+            kukka_pane: unique_pane,
+            all_ignored,
+            ..CodexTuiMatch::default()
+        },
+    }
 }
 
 struct InotifyFd(libc::c_int);

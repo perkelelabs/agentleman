@@ -399,3 +399,148 @@ impl ManualHoldGuard {
         Some(Self { _stream: stream })
     }
 }
+
+/// Resolves Kukka's scripting IPC socket path (`override_path`, `$KUKKA_SOCKET`,
+/// `$XDG_RUNTIME_DIR/kukka/ipc.sock`, or `$XDG_STATE_HOME/kukka/ipc.sock` /
+/// `~/.local/state/kukka/ipc.sock`).
+pub fn kukka_socket_path(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(custom) = env::var("KUKKA_SOCKET") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("kukka").join("ipc.sock"));
+        }
+    }
+    if let Ok(state_home) = env::var("XDG_STATE_HOME") {
+        let trimmed = state_home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("kukka").join("ipc.sock"));
+        }
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("state")
+                .join("kukka")
+                .join("ipc.sock")
+        })
+}
+
+/// Sends Kukka's `set-restore-command` IPC request so a pane restarts with the exact
+/// session resume command after a reboot or crash.
+pub fn send_kukka_set_restore_command(
+    socket_override: Option<&Path>,
+    pane: u64,
+    pid: Option<u32>,
+    command: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("empty restore command".to_string());
+    }
+    let path =
+        kukka_socket_path(socket_override).ok_or_else(|| "no kukka socket path".to_string())?;
+    send_kukka_set_restore_command_to(&path, pane, pid, command, timeout)
+}
+
+fn send_kukka_set_restore_command_to(
+    path: &Path,
+    pane: u64,
+    pid: Option<u32>,
+    command: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut stream = UnixStream::connect(path)
+        .map_err(|e| format!("failed to connect to kukka socket {}: {e}", path.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut payload = json!({
+        "v": 1,
+        "id": 1,
+        "cmd": "set-restore-command",
+        "pane": pane,
+        "command": command,
+    });
+    if let Some(pid) = pid.filter(|&p| p != 0)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("pid".to_string(), json!(pid));
+    }
+
+    let line = format!("{payload}\n");
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("failed to write kukka ipc request: {e}"))?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    reader
+        .read_line(&mut resp)
+        .map_err(|e| format!("failed to read kukka ipc reply: {e}"))?;
+    let parsed: Value = serde_json::from_str(resp.trim())
+        .map_err(|e| format!("invalid kukka ipc reply '{}': {e}", resp.trim()))?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        let err = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        Err(format!("kukka ipc error: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_kukka_set_restore_command_speaks_kukka_v1_json_lines() {
+        let sock = PathBuf::from(format!(
+            "/tmp/agentleman-kukka-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let _ = writeln!(conn, r#"{{"v":1,"id":1,"ok":true,"result":null}}"#);
+            req
+        });
+
+        let cmd = vec![
+            "agy".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--resume".to_string(),
+            "1a701133".to_string(),
+        ];
+        send_kukka_set_restore_command_to(&sock, 5, Some(8245), &cmd, Duration::from_secs(2))
+            .unwrap();
+        let req = srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
+
+        assert_eq!(req["v"], json!(1));
+        assert_eq!(req["cmd"], json!("set-restore-command"));
+        assert_eq!(req["pane"], json!(5));
+        assert_eq!(req["pid"], json!(8245));
+        assert_eq!(req["command"], json!(cmd));
+    }
+}
