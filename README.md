@@ -96,6 +96,19 @@ cargo build --release
 install -Dm755 target/release/agentleman ~/.local/bin/agentleman
 ```
 
+### With just
+
+The `justfile` contains the build, test and install steps. Run `just` to list all recipes.
+
+```bash
+just check         # cargo fmt --check, clippy and the unit tests
+just install       # build, copy to ~/.local/bin, then run `agentleman install`
+just install-bin   # build and copy the binary only (no daemon, no hooks)
+just uninstall     # run `agentleman uninstall`, then remove the binary
+```
+
+Set `BINDIR` to install to a different directory, for example `BINDIR=/usr/local/bin just install-bin`.
+
 ### Linux via Podman (no host Rust toolchain required)
 
 ```bash
