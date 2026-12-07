@@ -1642,10 +1642,9 @@ mod tests {
             "--output-format=json".into(),
             "summarize".into(),
         ]));
-        assert!(is_non_interactive_agent_args(&[
-            "agy".into(),
-            "acp".into(),
-        ]));
+        assert!(is_non_interactive_agent_args(
+            &["agy".into(), "acp".into(),]
+        ));
     }
 
     #[test]
