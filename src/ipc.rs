@@ -400,41 +400,144 @@ impl ManualHoldGuard {
     }
 }
 
-/// Resolves Kukka's scripting IPC socket path (`override_path`, `$KUKKA_SOCKET`,
-/// `$XDG_RUNTIME_DIR/kukka/ipc.sock`, or `$XDG_STATE_HOME/kukka/ipc.sock` /
-/// `~/.local/state/kukka/ipc.sock`).
-pub fn kukka_socket_path(override_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = override_path.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(path.to_path_buf());
-    }
-    if let Ok(custom) = env::var("KUKKA_SOCKET") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+/// Returns `(candidates, authoritative)` for Kukka's scripting IPC socket.
+///
+/// Inside Flatpak, Kukka sets `KUKKA_SOCKET=$XDG_RUNTIME_DIR/kukka/ipc.sock` (the path inside
+/// the sandbox), whereas host processes reach the same socket at
+/// `$XDG_RUNTIME_DIR/.flatpak/dev.kukka.Kukka/xdg-run/kukka/ipc.sock`. When the explicit
+/// socket equals the default native path, both Flatpak (preferred) and native candidates are
+/// returned so host hooks find Flatpak Kukka cleanly even if another native Kukka is running.
+pub fn kukka_candidate_sockets(
+    override_path: Option<&Path>,
+    env_socket: Option<&str>,
+    runtime_dir: Option<&str>,
+    state_home: Option<&str>,
+    home: Option<&str>,
+) -> (Vec<PathBuf>, bool) {
+    let runtime = runtime_dir.map(str::trim).filter(|s| !s.is_empty());
+    let default_native = runtime.map(|rt| PathBuf::from(rt).join("kukka").join("ipc.sock"));
+    let flatpak_sock = runtime.map(|rt| {
+        PathBuf::from(rt)
+            .join(".flatpak")
+            .join("dev.kukka.Kukka")
+            .join("xdg-run")
+            .join("kukka")
+            .join("ipc.sock")
+    });
+
+    let explicit = override_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            env_socket
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    if let Some(ref explicit_path) = explicit {
+        let is_default_native = default_native
+            .as_ref()
+            .is_some_and(|native| native == explicit_path);
+        if !is_default_native {
+            return (vec![explicit_path.clone()], true);
         }
     }
-    if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
-        let trimmed = runtime_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("kukka").join("ipc.sock"));
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
         }
+    };
+    if let Some(p) = flatpak_sock {
+        push_unique(p);
     }
-    if let Ok(state_home) = env::var("XDG_STATE_HOME") {
-        let trimmed = state_home.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("kukka").join("ipc.sock"));
-        }
+    if let Some(p) = default_native {
+        push_unique(p);
     }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| {
+    if let Some(st) = state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(st).join("kukka").join("ipc.sock"));
+    } else if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(
             PathBuf::from(h)
                 .join(".local")
                 .join("state")
                 .join("kukka")
-                .join("ipc.sock")
-        })
+                .join("ipc.sock"),
+        );
+    }
+    (candidates, false)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_ancestors(start_pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pid = start_pid;
+    for _ in 0..32 {
+        if pid <= 1 || out.contains(&pid) {
+            break;
+        }
+        out.push(pid);
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            break;
+        };
+        let Some((ppid, _, _, _)) = crate::bookkeeping::parse_proc_stat_ids(&stat) else {
+            break;
+        };
+        if ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_ancestors(_start_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+fn kukka_socket_owns_pane(
+    path: &Path,
+    pane: u64,
+    ancestors: &[u32],
+    timeout: Duration,
+) -> Option<bool> {
+    let mut stream = UnixStream::connect(path).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(b"{\"v\":1,\"id\":1,\"cmd\":\"list\"}\n")
+        .ok()?;
+    let _ = stream.flush();
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    reader.read_line(&mut resp).ok()?;
+    let parsed: Value = serde_json::from_str(resp.trim()).ok()?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let windows = parsed.get("result").and_then(Value::as_array)?;
+    for w in windows {
+        let Some(tabs) = w.get("tabs").and_then(Value::as_array) else {
+            continue;
+        };
+        for t in tabs {
+            let Some(panes) = t.get("panes").and_then(Value::as_array) else {
+                continue;
+            };
+            for p in panes {
+                if p.get("id").and_then(Value::as_u64) == Some(pane) {
+                    if ancestors.is_empty() {
+                        return Some(true);
+                    }
+                    let pane_pid = p.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    return Some(pane_pid != 0 && ancestors.contains(&pane_pid));
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Sends Kukka's `set-restore-command` IPC request so a pane restarts with the exact
@@ -449,9 +552,54 @@ pub fn send_kukka_set_restore_command(
     if command.is_empty() {
         return Err("empty restore command".to_string());
     }
-    let path =
-        kukka_socket_path(socket_override).ok_or_else(|| "no kukka socket path".to_string())?;
-    send_kukka_set_restore_command_to(&path, pane, pid, command, timeout)
+    let env_socket = env::var("KUKKA_SOCKET").ok();
+    let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
+    let state_home = env::var("XDG_STATE_HOME").ok();
+    let home = env::var("HOME").ok();
+    let (candidates, authoritative) = kukka_candidate_sockets(
+        socket_override,
+        env_socket.as_deref(),
+        runtime_dir.as_deref(),
+        state_home.as_deref(),
+        home.as_deref(),
+    );
+    if candidates.is_empty() {
+        return Err("no kukka socket path".to_string());
+    }
+    if authoritative {
+        return send_kukka_set_restore_command_to(&candidates[0], pane, pid, command, timeout);
+    }
+
+    let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err("no live kukka socket found".to_string());
+    }
+    if existing.len() == 1 {
+        return send_kukka_set_restore_command_to(&existing[0], pane, pid, command, timeout);
+    }
+
+    // Multiple Kukka instances exist (e.g. Flatpak + native): match the instance whose pane
+    // PID is an ancestor of `pid` (so colliding pane IDs never hit the wrong instance).
+    let ancestors = pid.map(pid_ancestors).unwrap_or_default();
+    let mut fallback: Option<&Path> = None;
+    for path in &existing {
+        match kukka_socket_owns_pane(path, pane, &ancestors, timeout) {
+            Some(true) => {
+                return send_kukka_set_restore_command_to(path, pane, pid, command, timeout);
+            }
+            Some(false) => {}
+            None => continue,
+        }
+        if fallback.is_none() && ancestors.is_empty() {
+            fallback = Some(path.as_path());
+        }
+    }
+    if let Some(path) = fallback {
+        return send_kukka_set_restore_command_to(path, pane, pid, command, timeout);
+    }
+    Err(format!(
+        "pane {pane} not found on any live kukka socket"
+    ))
 }
 
 fn send_kukka_set_restore_command_to(
@@ -506,6 +654,36 @@ fn send_kukka_set_restore_command_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kukka_candidate_sockets_prefers_flatpak_when_socket_is_default_native() {
+        let (cands, auth) = kukka_candidate_sockets(
+            Some(Path::new("/run/user/1000/kukka/ipc.sock")),
+            None,
+            Some("/run/user/1000"),
+            None,
+            Some("/home/mpa"),
+        );
+        assert!(!auth);
+        assert_eq!(
+            cands,
+            vec![
+                PathBuf::from("/run/user/1000/.flatpak/dev.kukka.Kukka/xdg-run/kukka/ipc.sock"),
+                PathBuf::from("/run/user/1000/kukka/ipc.sock"),
+                PathBuf::from("/home/mpa/.local/state/kukka/ipc.sock"),
+            ]
+        );
+
+        let (custom, auth) = kukka_candidate_sockets(
+            Some(Path::new("/tmp/custom-kukka.sock")),
+            None,
+            Some("/run/user/1000"),
+            None,
+            Some("/home/mpa"),
+        );
+        assert!(auth);
+        assert_eq!(custom, vec![PathBuf::from("/tmp/custom-kukka.sock")]);
+    }
 
     #[test]
     fn send_kukka_set_restore_command_speaks_kukka_v1_json_lines() {
