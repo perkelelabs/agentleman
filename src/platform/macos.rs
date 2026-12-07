@@ -244,6 +244,10 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     HookHostProcess::default()
 }
 
+pub fn find_codex_tui_kukka_pane(_target_cwd: &str) -> Option<u64> {
+    None
+}
+
 pub fn play_sound(kind: SoundKind) {
     play_sound_ex(kind, true);
 }

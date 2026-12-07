@@ -14,8 +14,9 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::bookkeeping::{
-    HookHostProcess, classify_agent_cli_process, lookup_proc_environ, parse_env_truthy,
-    parse_proc_cmdline, parse_proc_stat_ppid_tty,
+    HookHostProcess, classify_agent_cli_process, codex_effective_cwd, is_codex_app_server_args,
+    is_non_interactive_agent_args_for, lookup_proc_environ, parse_env_truthy, parse_proc_cmdline,
+    parse_proc_stat_ppid_tty, select_unique_kukka_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::state::{
@@ -1797,8 +1798,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
 }
 
 /// Walks Linux `/proc` ancestors starting from our parent PID to find the hosting agent CLI
-/// process (`agy` or `claude`), inspect its argv/TTY/environ, and detect whether it is nested
-/// inside another agent CLI process.
+/// process (`agy`, `claude`, or `codex`), inspect its argv/TTY/environ, and detect whether it is
+/// nested inside another agent CLI process.
 pub fn inspect_hook_host_process() -> HookHostProcess {
     let mut host = HookHostProcess::default();
     let mut saw_non_agent_above_host = false;
@@ -1853,6 +1854,76 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     }
 
     host
+}
+
+/// Finds the Kukka pane ID of an interactive `codex` TUI whose workspace matches `target_cwd`.
+/// Used when Codex executes hooks inside its shared background `codex app-server` daemon, whose
+/// own inherited `KUKKA_PANE` belongs to whichever terminal originally spawned the daemon.
+pub fn find_codex_tui_kukka_pane(target_cwd: &str) -> Option<u64> {
+    let target_path = Path::new(target_cwd.trim());
+    if target_path.as_os_str().is_empty() {
+        return None;
+    }
+    let target_canon = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return None;
+    };
+
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
+            continue;
+        };
+        if !matches!(comm.trim(), "codex" | "node" | "nodejs" | "bun" | "deno") {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
+            continue;
+        };
+        let Some((_, tty_nr)) = parse_proc_stat_ppid_tty(&stat) else {
+            continue;
+        };
+        if tty_nr == 0 {
+            continue;
+        }
+        let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        let args = parse_proc_cmdline(&cmdline_bytes);
+        if classify_agent_cli_process(&comm, &args) != Some("codex") {
+            continue;
+        }
+        if is_codex_app_server_args(&args)
+            || is_non_interactive_agent_args_for(Some("codex"), &args)
+        {
+            continue;
+        }
+        let proc_cwd = fs::read_link(proc_dir.join("cwd")).ok();
+        let Some(eff_cwd) = codex_effective_cwd(&args, proc_cwd.as_deref()) else {
+            continue;
+        };
+        let eff_canon = fs::canonicalize(&eff_cwd).unwrap_or(eff_cwd);
+        if eff_canon != target_canon {
+            continue;
+        }
+        let pane = fs::read(proc_dir.join("environ"))
+            .ok()
+            .and_then(|env_bytes| {
+                lookup_proc_environ(&env_bytes, "KUKKA_PANE")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+        candidates.push(pane);
+    }
+
+    select_unique_kukka_pane(&candidates)
 }
 
 /// Handles audio cleanly on lid close:

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -521,8 +521,8 @@ pub fn format_stop_notification(
     (summary, body)
 }
 
-/// Parses a hook JSON payload (Antigravity CLI `agy` or Claude Code) from stdin into a
-/// normalized `HookAction`. Never fails on empty or malformed JSON.
+/// Parses a hook JSON payload (Antigravity CLI `agy`, Claude Code, or Codex CLI) from stdin
+/// into a normalized `HookAction`. Never fails on empty or malformed JSON.
 pub fn parse_hook_payload(
     raw_stdin: &str,
     event: HookEvent,
@@ -530,6 +530,10 @@ pub fn parse_hook_payload(
 ) -> HookAction {
     let parsed: Option<Value> = serde_json::from_str(raw_stdin.trim()).ok();
     let obj = parsed.as_ref().and_then(Value::as_object);
+
+    let hook_event_name = obj
+        .and_then(|m| m.get("hook_event_name").and_then(Value::as_str))
+        .map(str::trim);
 
     let inferred_source = if let Some(s) = source_hint.filter(|s| !s.is_empty() && *s != "auto") {
         s.to_string()
@@ -539,7 +543,13 @@ pub fn parse_hook_payload(
         "agy".to_string()
     } else if obj.is_some_and(|m| m.contains_key("session_id") || m.contains_key("hook_event_name"))
     {
-        "claude".to_string()
+        let is_codex = obj.is_some_and(|m| m.contains_key("turn_id"))
+            || hook_event_name.is_some_and(|e| e.eq_ignore_ascii_case("interrupt"));
+        if is_codex {
+            "codex".to_string()
+        } else {
+            "claude".to_string()
+        }
     } else {
         "agent".to_string()
     };
@@ -586,19 +596,22 @@ pub fn parse_hook_payload(
             detail,
         },
         HookEvent::Stop => {
-            let outcome = obj
-                .and_then(|m| m.get("terminationReason").and_then(Value::as_str))
-                .map(AgentOutcome::from_termination_reason)
-                .unwrap_or_else(|| {
-                    let has_err = obj
-                        .and_then(|m| m.get("error").and_then(Value::as_str))
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if has_err {
-                        AgentOutcome::Error
-                    } else {
-                        AgentOutcome::Done
-                    }
-                });
+            let outcome = if hook_event_name.is_some_and(|e| e.eq_ignore_ascii_case("interrupt")) {
+                AgentOutcome::Canceled
+            } else {
+                obj.and_then(|m| m.get("terminationReason").and_then(Value::as_str))
+                    .map(AgentOutcome::from_termination_reason)
+                    .unwrap_or_else(|| {
+                        let has_err = obj
+                            .and_then(|m| m.get("error").and_then(Value::as_str))
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if has_err {
+                            AgentOutcome::Error
+                        } else {
+                            AgentOutcome::Done
+                        }
+                    })
+            };
 
             let fully_idle = obj
                 .and_then(|m| m.get("fullyIdle").and_then(Value::as_bool))
@@ -626,6 +639,28 @@ pub fn parse_hook_payload(
     }
 }
 
+/// Extracts the `cwd` field from a hook JSON payload, if present and non-empty.
+pub fn extract_hook_cwd(raw_stdin: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw_stdin.trim()).ok()?;
+    parsed
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns `true` if the hook JSON payload indicates a subagent event (non-empty `agent_id`).
+pub fn payload_is_subagent(raw_stdin: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_stdin.trim()) else {
+        return false;
+    };
+    parsed
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Returns the JSON response stdout expected by the hook host so it never blocks.
 pub fn hook_stdout_response(event: HookEvent, source: &str) -> &'static str {
     match (event, source) {
@@ -637,9 +672,9 @@ pub fn hook_stdout_response(event: HookEvent, source: &str) -> &'static str {
 /// Inspected metadata about the agent CLI process hosting a lifecycle hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HookHostProcess {
-    /// Process ID of the hosting agent process (`agy`, `claude`), if found.
+    /// Process ID of the hosting agent process (`agy`, `claude`, `codex`), if found.
     pub pid: Option<u32>,
-    /// Canonical agent CLI name (`"agy"` or `"claude"`), if found.
+    /// Canonical agent CLI name (`"agy"`, `"claude"`, or `"codex"`), if found.
     pub name: Option<String>,
     /// Full argv of the hosting agent process.
     pub args: Vec<String>,
@@ -666,6 +701,8 @@ pub struct HookEnvContext {
     pub force: bool,
     /// `AGY_NESTED_DELEGATE` is truthy in hook env.
     pub agy_nested_delegate: bool,
+    /// Hook payload explicitly identifies a subagent (`agent_id` present and non-empty).
+    pub is_subagent: bool,
     /// Inspected hosting agent CLI process (if found in `/proc` ancestors).
     pub host: HookHostProcess,
 }
@@ -746,14 +783,15 @@ fn first_js_script_arg_index(args: &[String]) -> Option<usize> {
     None
 }
 
-/// Identifies whether a process is an `agy` or `claude` CLI binary (including Node/Bun-wrapped
-/// `claude` / `claude-code/cli.js` invocations).
+/// Identifies whether a process is an `agy`, `claude`, or `codex` CLI binary (including
+/// Node/Bun/Deno-wrapped invocations).
 pub fn classify_agent_cli_process(comm: &str, args: &[String]) -> Option<&'static str> {
     let argv0_base = args.first().and_then(|a| path_basename(a));
     for candidate in [argv0_base, Some(comm.trim())].into_iter().flatten() {
         match candidate {
             "agy" => return Some("agy"),
             "claude" => return Some("claude"),
+            "codex" => return Some("codex"),
             _ => {}
         }
     }
@@ -765,17 +803,149 @@ pub fn classify_agent_cli_process(comm: &str, args: &[String]) -> Option<&'stati
                 Some("claude" | "claude.js" | "claude.mjs" | "claude.cjs") => {
                     return Some("claude");
                 }
+                Some("codex" | "codex.js" | "codex.mjs" | "codex.cjs") => {
+                    return Some("codex");
+                }
                 Some("agy") => return Some("agy"),
                 Some("cli.js" | "cli.mjs" | "cli.cjs")
                     if script.contains("claude-code") || script.contains("claude_code") =>
                 {
                     return Some("claude");
                 }
+                Some("cli.js" | "cli.mjs" | "cli.cjs")
+                    if script.contains("@openai/codex") || script.contains("openai-codex") =>
+                {
+                    return Some("codex");
+                }
                 _ => {}
             }
         }
     }
     None
+}
+
+fn cli_args_start_index(args: &[String]) -> usize {
+    if matches!(
+        args.first().and_then(|a| path_basename(a)),
+        Some("node" | "nodejs" | "bun" | "deno")
+    ) {
+        if let Some(script_idx) = first_js_script_arg_index(args) {
+            return script_idx + 1;
+        }
+    }
+    1
+}
+
+fn codex_flag_takes_required_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-c" | "--config"
+            | "--enable"
+            | "--disable"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--env"
+            | "-i"
+            | "--image"
+            | "-m"
+            | "--model"
+            | "--local-provider"
+            | "-p"
+            | "--profile"
+            | "-s"
+            | "--sandbox"
+            | "-C"
+            | "--cd"
+            | "--add-dir"
+            | "-a"
+            | "--ask-for-approval"
+    )
+}
+
+/// Extracts the first positional subcommand (if any) from a `codex` CLI argv, skipping global
+/// Codex flags and their values (including `-p`/`--profile`, which is interactive in Codex).
+pub fn codex_subcommand(args: &[String]) -> Option<&str> {
+    if args.len() <= 1 {
+        return None;
+    }
+    let mut i = cli_args_start_index(args);
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if codex_flag_takes_required_value(arg) {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` when `args` are a `codex app-server` invocation (Codex's shared background
+/// daemon that executes hooks on behalf of interactive TUI/IDE clients without its own TTY).
+pub fn is_codex_app_server_args(args: &[String]) -> bool {
+    codex_subcommand(args) == Some("app-server")
+}
+
+/// Resolves the effective workspace directory for an interactive `codex` TUI process, taking
+/// `-C` / `--cd` overrides into account on top of `/proc/<pid>/cwd`.
+pub fn codex_effective_cwd(args: &[String], proc_cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut cd_arg: Option<&str> = None;
+    let mut i = cli_args_start_index(args);
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" || arg == "--cd" {
+            if let Some(val) = args.get(i + 1) {
+                cd_arg = Some(val.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--cd=")
+            .or_else(|| arg.strip_prefix("-C").filter(|v| !v.is_empty()))
+        {
+            cd_arg = Some(val);
+            i += 1;
+            continue;
+        }
+        if codex_flag_takes_required_value(arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    match cd_arg {
+        Some(raw) if !raw.trim().is_empty() => {
+            let p = Path::new(raw.trim());
+            if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else {
+                Some(proc_cwd.map(|base| base.join(p)).unwrap_or_else(|| p.to_path_buf()))
+            }
+        }
+        _ => proc_cwd.map(Path::to_path_buf),
+    }
+}
+
+/// Picks a Kukka pane ID only when every matching interactive Codex TUI agrees on the same pane
+/// (returning `None` if no TUI matched or if another matching TUI has a different/missing pane).
+pub fn select_unique_kukka_pane(candidates: &[Option<u64>]) -> Option<u64> {
+    let first = (*candidates.first()?)?;
+    if candidates.iter().all(|&p| p == Some(first)) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 fn flag_takes_required_value(arg: &str) -> bool {
@@ -809,24 +979,23 @@ fn flag_takes_optional_value(arg: &str) -> bool {
 
 /// Returns `true` if `args` represent a non-interactive / programmatic CLI invocation
 /// (`-p`, `--print`, `--prompt`, `--output-format`, `--input-format`, `--json-schema`,
-/// or `acp` stdio server), while allowing interactive modes such as `-i` / `--prompt-interactive`.
-pub fn is_non_interactive_agent_args(args: &[String]) -> bool {
+/// or `acp` stdio server for `agy`/`claude`; `exec`/`e`/`review`/`exec-server` for `codex`),
+/// while allowing interactive modes such as `agy -i` or `codex -p <profile>`.
+pub fn is_non_interactive_agent_args_for(agent_name: Option<&str>, args: &[String]) -> bool {
     if args.len() <= 1 {
         return false;
     }
 
-    // Skip argv[0] (and runtime flags + script path if invoked via node/bun/deno)
-    let mut start_idx = 1;
-    if matches!(
-        args.first().and_then(|a| path_basename(a)),
-        Some("node" | "nodejs" | "bun" | "deno")
-    ) {
-        if let Some(script_idx) = first_js_script_arg_index(args) {
-            start_idx = script_idx + 1;
-        }
+    let effective_agent = agent_name.or_else(|| classify_agent_cli_process("", args));
+    if effective_agent == Some("codex") {
+        return matches!(
+            codex_subcommand(args),
+            Some("exec" | "e" | "review" | "exec-server")
+        );
     }
 
-    let mut i = start_idx;
+    // Skip argv[0] (and runtime flags + script path if invoked via node/bun/deno)
+    let mut i = cli_args_start_index(args);
     let mut saw_positional = false;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -873,6 +1042,12 @@ pub fn is_non_interactive_agent_args(args: &[String]) -> bool {
     false
 }
 
+/// Convenience wrapper over `is_non_interactive_agent_args_for` inferring agent name from `args`.
+#[cfg(test)]
+pub fn is_non_interactive_agent_args(args: &[String]) -> bool {
+    is_non_interactive_agent_args_for(None, args)
+}
+
 /// Decides whether a lifecycle hook event belongs to an interactive user session that
 /// `agentleman` should track and notify on, or an automated/background/nested invocation
 /// that should be ignored silently.
@@ -880,10 +1055,13 @@ pub fn should_track_hook(ctx: &HookEnvContext) -> HookFilterDecision {
     if ctx.ignore || ctx.host.host_ignore_env {
         return HookFilterDecision::Ignore("AGENTLEMAN_IGNORE");
     }
-    // Nested delegations and child agents spawned inside an outer agent stay ignored even if
-    // the parent interactive session happened to set AGENTLEMAN_FORCE=1.
+    // Nested delegations, subagents, and child agents spawned inside an outer agent stay ignored
+    // even if the parent interactive session happened to set AGENTLEMAN_FORCE=1.
     if ctx.agy_nested_delegate || ctx.host.host_nested_delegate_env {
         return HookFilterDecision::Ignore("nested delegate");
+    }
+    if ctx.is_subagent {
+        return HookFilterDecision::Ignore("subagent hook event");
     }
     if ctx.host.has_agent_ancestor {
         return HookFilterDecision::Ignore("nested inside another agent");
@@ -891,10 +1069,14 @@ pub fn should_track_hook(ctx: &HookEnvContext) -> HookFilterDecision {
     if ctx.force || ctx.host.host_force_env {
         return HookFilterDecision::Track;
     }
-    if is_non_interactive_agent_args(&ctx.host.args) {
+    if is_non_interactive_agent_args_for(ctx.host.name.as_deref(), &ctx.host.args) {
         return HookFilterDecision::Ignore("non-interactive print/batch CLI mode");
     }
-    if ctx.host.name.is_some() && ctx.host.has_tty == Some(false) {
+    // Codex runs interactive TUI turns through its shared background `codex app-server` daemon,
+    // which has no controlling terminal of its own (`tty_nr == 0`).
+    let is_codex_app_server =
+        ctx.host.name.as_deref() == Some("codex") && is_codex_app_server_args(&ctx.host.args);
+    if ctx.host.name.is_some() && ctx.host.has_tty == Some(false) && !is_codex_app_server {
         return HookFilterDecision::Ignore("headless background process (no TTY)");
     }
     HookFilterDecision::Track
@@ -1052,6 +1234,119 @@ pub fn remove_claude_settings_json(existing: &str) -> Result<String, String> {
         .map_err(|e| format!("failed to serialize Claude settings.json: {e}"))?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+/// Position-stable upsert of an `agentleman` hook matcher group into a Codex `hooks.json`
+/// event array. Updating an existing entry in place (and only appending when absent) avoids
+/// shifting indices of other trusted hooks in Codex's `hooks.state` table.
+fn upsert_agentleman_hook_group(arr: &mut Vec<Value>, new_group: Value) {
+    if let Some(first_idx) = arr.iter().position(is_agentleman_claude_hook_group) {
+        arr[first_idx] = new_group;
+        let mut idx = 0usize;
+        arr.retain(|entry| {
+            let keep = idx == first_idx || !is_agentleman_claude_hook_group(entry);
+            idx += 1;
+            keep
+        });
+    } else {
+        arr.push(new_group);
+    }
+}
+
+/// Idempotently merges `UserPromptSubmit`, `Stop`, and `Interrupt` hooks into Codex CLI
+/// `hooks.json` (`{"hooks": { ... }}`) while preserving existing hooks and array positions.
+pub fn merge_codex_hooks_json(existing: Option<&str>, binary_path: &str) -> Result<String, String> {
+    let mut root: Map<String, Value> = match existing {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
+            .map_err(|e| format!("failed to parse existing Codex hooks.json: {e}"))?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "existing Codex hooks.json root must be a JSON object".to_string())?,
+        _ => Map::new(),
+    };
+
+    let hooks_val = root
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or_else(|| "Codex hooks.json 'hooks' field must be an object".to_string())?;
+
+    let start_cmd = format!("{binary_path} hook start --source codex");
+    let stop_cmd = format!("{binary_path} hook stop --source codex");
+
+    // Codex clamps Interrupt hook timeouts to 3s, so keep Interrupt at 3s to avoid warnings.
+    for (event_name, cmd, timeout) in [
+        ("UserPromptSubmit", start_cmd, 5u64),
+        ("Stop", stop_cmd.clone(), 5u64),
+        ("Interrupt", stop_cmd, 3u64),
+    ] {
+        let arr_val = hooks_obj
+            .entry(event_name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let arr = arr_val
+            .as_array_mut()
+            .ok_or_else(|| format!("Codex hooks.{event_name} must be an array"))?;
+        let group = json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd,
+                    "timeout": timeout
+                }
+            ]
+        });
+        upsert_agentleman_hook_group(arr, group);
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|e| format!("failed to serialize Codex hooks.json: {e}"))?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// Removes `agentleman` hooks from Codex CLI `hooks.json`. Returns `Ok(None)` if the root
+/// JSON object becomes empty so the caller can delete the file cleanly.
+pub fn remove_codex_hooks_json(existing: &str) -> Result<Option<String>, String> {
+    let mut root = serde_json::from_str::<Value>(existing)
+        .map_err(|e| format!("failed to parse existing Codex hooks.json: {e}"))?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "existing Codex hooks.json root must be a JSON object".to_string())?;
+
+    if let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event_name in ["UserPromptSubmit", "Stop", "Interrupt"] {
+            if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+                arr.retain(|entry| !is_agentleman_claude_hook_group(entry));
+            }
+            if hooks_obj
+                .get(event_name)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                hooks_obj.remove(event_name);
+            }
+        }
+        if hooks_obj.is_empty() {
+            root.remove("hooks");
+        }
+    }
+
+    if root.is_empty() {
+        return Ok(None);
+    }
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|e| format!("failed to serialize Codex hooks.json: {e}"))?;
+    rendered.push('\n');
+    Ok(Some(rendered))
+}
+
+/// Heuristic check for whether Codex `config.toml` already contains persisted `trusted_hash`
+/// entries referencing `hooks_path`, used only to decide whether to show the `/hooks` reminder.
+pub fn codex_config_has_trusted_hooks(config_toml: &str, hooks_path: &Path) -> bool {
+    let path_str = hooks_path.to_string_lossy();
+    config_toml.contains("trusted_hash") && config_toml.contains(path_str.as_ref())
 }
 
 /// Generates the systemd user service unit file for `agentleman daemon`.
@@ -1756,6 +2051,327 @@ mod tests {
         assert!(matches!(
             should_track_hook(&ignored),
             HookFilterDecision::Ignore(_)
+        ));
+    }
+
+    #[test]
+    fn parse_codex_hook_payloads_and_interrupt_outcome() {
+        let codex_start = r#"{
+            "session_id": "01a24e24-17ee-7442-8d34-029a8faf1a8f",
+            "turn_id": "01a24e24-1e18-7a72-920e-7890eb5a524a",
+            "transcript_path": "/home/mpa/.codex/sessions/2026/12/07/rollout.jsonl",
+            "cwd": "/home/mpa/Projects/agentleman",
+            "hook_event_name": "UserPromptSubmit",
+            "model": "gpt-6.2-sol",
+            "permission_mode": "default",
+            "prompt": "add codex hook support"
+        }"#;
+        assert_eq!(
+            parse_hook_payload(codex_start, HookEvent::Start, Some("auto")),
+            HookAction::Start {
+                id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
+                label: "agentleman".into(),
+                source: "codex".into(),
+                detail: Some("add codex hook support".into()),
+            }
+        );
+        assert_eq!(
+            extract_hook_cwd(codex_start).as_deref(),
+            Some("/home/mpa/Projects/agentleman")
+        );
+        assert!(!payload_is_subagent(codex_start));
+
+        let codex_subagent_start = r#"{
+            "session_id": "sub-1",
+            "turn_id": "turn-1",
+            "agent_id": "agent-42",
+            "agent_type": "explorer",
+            "cwd": "/home/mpa/Projects/agentleman",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "inspect files"
+        }"#;
+        assert!(payload_is_subagent(codex_subagent_start));
+
+        let codex_stop = r#"{
+            "session_id": "01a24e24-17ee-7442-8d34-029a8faf1a8f",
+            "turn_id": "01a24e24-1e18-7a72-920e-7890eb5a524a",
+            "cwd": "/home/mpa/Projects/agentleman",
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "done"
+        }"#;
+        assert_eq!(
+            parse_hook_payload(codex_stop, HookEvent::Stop, Some("codex")),
+            HookAction::Stop {
+                id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
+                label: "agentleman".into(),
+                source: "codex".into(),
+                detail: None,
+                outcome: AgentOutcome::Done,
+            }
+        );
+
+        let codex_interrupt = r#"{
+            "session_id": "01a24e24-17ee-7442-8d34-029a8faf1a8f",
+            "turn_id": "01a24e24-1e18-7a72-920e-7890eb5a524a",
+            "cwd": "/home/mpa/Projects/agentleman",
+            "hook_event_name": "Interrupt"
+        }"#;
+        assert_eq!(
+            parse_hook_payload(codex_interrupt, HookEvent::Stop, None),
+            HookAction::Stop {
+                id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
+                label: "agentleman".into(),
+                source: "codex".into(),
+                detail: None,
+                outcome: AgentOutcome::Canceled,
+            }
+        );
+        assert_eq!(hook_stdout_response(HookEvent::Start, "codex"), "{}");
+        assert_eq!(hook_stdout_response(HookEvent::Stop, "codex"), "{}");
+    }
+
+    #[test]
+    fn classify_and_filter_codex_interactive_app_server_and_exec() {
+        assert_eq!(
+            classify_agent_cli_process(
+                "codex",
+                &[
+                    "/home/mpa/.codex/packages/app-server-daemon/bin/codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                    "--managed-daemon".into(),
+                ]
+            ),
+            Some("codex")
+        );
+        assert_eq!(
+            classify_agent_cli_process(
+                "node",
+                &[
+                    "/usr/bin/node".into(),
+                    "/usr/lib/node_modules/@openai/codex/bin/codex.js".into(),
+                ]
+            ),
+            Some("codex")
+        );
+
+        // Codex -p is --profile (interactive!), NOT --print
+        assert!(!is_non_interactive_agent_args(&[
+            "codex".into(),
+            "-p".into(),
+            "work".into(),
+        ]));
+        assert!(!is_non_interactive_agent_args(&[
+            "codex".into(),
+            "--dangerously-bypass-approvals-and-sandbox".into(),
+        ]));
+        assert!(!is_non_interactive_agent_args(&[
+            "codex".into(),
+            "resume".into(),
+            "--last".into(),
+        ]));
+        assert!(!is_non_interactive_agent_args(&[
+            "codex".into(),
+            "app-server".into(),
+            "--listen".into(),
+            "unix://".into(),
+            "--managed-daemon".into(),
+        ]));
+        assert!(is_codex_app_server_args(&[
+            "codex".into(),
+            "-c".into(),
+            "model=\"o3\"".into(),
+            "app-server".into(),
+            "--managed-daemon".into(),
+        ]));
+
+        // Non-interactive Codex subcommands must be flagged
+        assert!(is_non_interactive_agent_args(&[
+            "codex".into(),
+            "exec".into(),
+            "fix tests".into(),
+        ]));
+        assert!(is_non_interactive_agent_args(&[
+            "codex".into(),
+            "-p".into(),
+            "ci".into(),
+            "e".into(),
+            "fix tests".into(),
+        ]));
+        assert!(is_non_interactive_agent_args(&[
+            "codex".into(),
+            "--model".into(),
+            "gpt-6.2-sol".into(),
+            "review".into(),
+            "--uncommitted".into(),
+        ]));
+        assert!(is_non_interactive_agent_args(&[
+            "codex".into(),
+            "exec-server".into(),
+        ]));
+
+        // Shared Codex app-server daemon has no TTY but serves interactive TUI sessions -> Track
+        let codex_daemon = HookEnvContext {
+            host: HookHostProcess {
+                pid: Some(11474),
+                name: Some("codex".into()),
+                args: vec![
+                    "/home/mpa/.codex/packages/app-server-daemon/bin/codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                    "--analytics-default-enabled".into(),
+                    "--managed-daemon".into(),
+                ],
+                has_tty: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(should_track_hook(&codex_daemon), HookFilterDecision::Track);
+
+        // Subagent hook inside Codex app-server -> Ignore (even with force)
+        let codex_subagent = HookEnvContext {
+            is_subagent: true,
+            force: true,
+            ..codex_daemon.clone()
+        };
+        assert!(matches!(
+            should_track_hook(&codex_subagent),
+            HookFilterDecision::Ignore(_)
+        ));
+
+        // Standalone headless codex --no-daemon (not app-server) -> Ignore
+        let headless_codex = HookEnvContext {
+            host: HookHostProcess {
+                pid: Some(50001),
+                name: Some("codex".into()),
+                args: vec!["codex".into(), "--no-daemon".into()],
+                has_tty: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            should_track_hook(&headless_codex),
+            HookFilterDecision::Ignore(_)
+        ));
+
+        // Standalone codex exec even with TTY -> Ignore
+        let codex_exec = HookEnvContext {
+            host: HookHostProcess {
+                pid: Some(50002),
+                name: Some("codex".into()),
+                args: vec!["codex".into(), "exec".into(), "say hi".into()],
+                has_tty: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            should_track_hook(&codex_exec),
+            HookFilterDecision::Ignore(_)
+        ));
+
+        // Effective cwd resolution & unique pane selection
+        assert_eq!(
+            codex_effective_cwd(
+                &["codex".into(), "-C".into(), "/tmp/repo".into()],
+                Some(Path::new("/home/mpa"))
+            ),
+            Some(PathBuf::from("/tmp/repo"))
+        );
+        assert_eq!(
+            codex_effective_cwd(
+                &["codex".into(), "--cd=sub".into()],
+                Some(Path::new("/home/mpa/Projects"))
+            ),
+            Some(PathBuf::from("/home/mpa/Projects/sub"))
+        );
+        assert_eq!(
+            codex_effective_cwd(
+                &["codex".into(), "-C/tmp/attached".into()],
+                Some(Path::new("/home/mpa"))
+            ),
+            Some(PathBuf::from("/tmp/attached"))
+        );
+        assert_eq!(
+            codex_effective_cwd(&["codex".into()], Some(Path::new("/home/mpa/Projects/x"))),
+            Some(PathBuf::from("/home/mpa/Projects/x"))
+        );
+        assert_eq!(select_unique_kukka_pane(&[]), None);
+        assert_eq!(select_unique_kukka_pane(&[None]), None);
+        assert_eq!(select_unique_kukka_pane(&[Some(51)]), Some(51));
+        assert_eq!(select_unique_kukka_pane(&[Some(51), Some(51)]), Some(51));
+        assert_eq!(select_unique_kukka_pane(&[Some(51), None]), None);
+        assert_eq!(select_unique_kukka_pane(&[Some(51), Some(52)]), None);
+    }
+
+    #[test]
+    fn merge_and_remove_codex_hooks_json_preserves_positions_and_cleans_up() {
+        // Fresh creation
+        let fresh = merge_codex_hooks_json(None, "/home/u/.local/bin/agentleman").unwrap();
+        let fresh_val: Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(
+            fresh_val["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "/home/u/.local/bin/agentleman hook start --source codex"
+        );
+        assert_eq!(
+            fresh_val["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "/home/u/.local/bin/agentleman hook stop --source codex"
+        );
+        assert_eq!(
+            fresh_val["hooks"]["Interrupt"][0]["hooks"][0]["command"],
+            "/home/u/.local/bin/agentleman hook stop --source codex"
+        );
+        assert_eq!(
+            fresh_val["hooks"]["Interrupt"][0]["hooks"][0]["timeout"],
+            3
+        );
+        // Removing from a file containing only agentleman returns None so the file can be deleted
+        assert_eq!(remove_codex_hooks_json(&fresh).unwrap(), None);
+
+        // Existing hooks before AND after agentleman keep their exact indices on re-install
+        let existing = r#"{
+            "description": "User hooks",
+            "hooks": {
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "echo first"}]},
+                    {"hooks": [{"type": "command", "command": "/old/agentleman hook stop --source codex"}]},
+                    {"hooks": [{"type": "command", "command": "echo last"}]}
+                ]
+            }
+        }"#;
+        let m1 = merge_codex_hooks_json(Some(existing), "/home/u/.local/bin/agentleman").unwrap();
+        let m2 = merge_codex_hooks_json(Some(&m1), "/home/u/.local/bin/agentleman").unwrap();
+        assert_eq!(m1, m2);
+        let parsed: Value = serde_json::from_str(&m2).unwrap();
+        assert_eq!(parsed["description"], "User hooks");
+        let stop_arr = parsed["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop_arr.len(), 3);
+        assert_eq!(stop_arr[0]["hooks"][0]["command"], "echo first");
+        assert_eq!(
+            stop_arr[1]["hooks"][0]["command"],
+            "/home/u/.local/bin/agentleman hook stop --source codex"
+        );
+        assert_eq!(stop_arr[2]["hooks"][0]["command"], "echo last");
+
+        let after_rem = remove_codex_hooks_json(&m2).unwrap().unwrap();
+        let after_val: Value = serde_json::from_str(&after_rem).unwrap();
+        assert_eq!(after_val["description"], "User hooks");
+        assert_eq!(after_val["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert!(after_val["hooks"].get("UserPromptSubmit").is_none());
+        assert!(after_val["hooks"].get("Interrupt").is_none());
+
+        assert!(codex_config_has_trusted_hooks(
+            "[hooks.state.'/home/u/.codex/hooks.json:Stop:0:0']\ntrusted_hash = \"abc\"\n",
+            Path::new("/home/u/.codex/hooks.json")
+        ));
+        assert!(!codex_config_has_trusted_hooks(
+            "model = \"gpt-6.2-astra\"\n",
+            Path::new("/home/u/.codex/hooks.json")
         ));
     }
 }

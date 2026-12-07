@@ -19,9 +19,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use bookkeeping::{
     AgentOutcome, BookkeeperConfig, HookAction, HookEnvContext, HookEvent, HookFilterDecision,
-    hook_stdout_response, merge_agy_hooks_json, merge_claude_settings_json, parse_env_truthy,
-    parse_hook_payload, remove_agy_hooks_json, remove_claude_settings_json, render_systemd_unit,
-    should_track_hook,
+    codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
+    is_codex_app_server_args, merge_agy_hooks_json, merge_claude_settings_json,
+    merge_codex_hooks_json, parse_env_truthy, parse_hook_payload, payload_is_subagent,
+    remove_agy_hooks_json, remove_claude_settings_json, remove_codex_hooks_json,
+    render_systemd_unit, should_track_hook,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
@@ -413,7 +415,7 @@ enum SubCmd {
         #[arg(short, long)]
         label: Option<String>,
 
-        /// Source name (e.g. agy, claude, cli)
+        /// Source name (e.g. agy, claude, codex, cli)
         #[arg(long, default_value = "cli")]
         source: String,
 
@@ -431,7 +433,7 @@ enum SubCmd {
         #[arg(short, long)]
         label: Option<String>,
 
-        /// Source name (e.g. agy, claude, cli)
+        /// Source name (e.g. agy, claude, codex, cli)
         #[arg(long, default_value = "cli")]
         source: String,
 
@@ -440,13 +442,13 @@ enum SubCmd {
         outcome: CliOutcome,
     },
 
-    /// Lifecycle hook adapter reading agent JSON from stdin (Antigravity CLI / Claude Code)
+    /// Lifecycle hook adapter reading agent JSON from stdin (Antigravity CLI / Claude Code / Codex CLI)
     Hook {
         /// Lifecycle event to report
         #[arg(value_enum)]
         event: CliHookEvent,
 
-        /// Hook source identifier (agy, claude, or auto)
+        /// Hook source identifier (agy, claude, codex, or auto)
         #[arg(long, default_value = "auto")]
         source: String,
     },
@@ -468,7 +470,7 @@ enum SubCmd {
         force_unmute: bool,
     },
 
-    /// Install systemd user daemon service and agent lifecycle hooks (agy / Claude Code)
+    /// Install systemd user daemon service and agent lifecycle hooks (agy / Claude Code / Codex CLI)
     Install {
         /// Skip installing/starting the systemd user service
         #[arg(long)]
@@ -1612,12 +1614,13 @@ fn detect_kukka_pane() -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn collect_hook_env_context() -> HookEnvContext {
+fn collect_hook_env_context(raw_stdin: &str) -> HookEnvContext {
     let env_truthy = |key: &str| parse_env_truthy(env::var(key).ok().as_deref());
     HookEnvContext {
         ignore: env_truthy("AGENTLEMAN_IGNORE") || env_truthy("AGENTLEMAN_DISABLE"),
         force: env_truthy("AGENTLEMAN_FORCE") || env_truthy("AGENTLEMAN_TRACK"),
         agy_nested_delegate: env_truthy("AGY_NESTED_DELEGATE"),
+        is_subagent: payload_is_subagent(raw_stdin),
         host: platform::inspect_hook_host_process(),
     }
 }
@@ -1635,7 +1638,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         | HookAction::Stop { source, .. } => source.clone(),
     };
 
-    let hook_ctx = collect_hook_env_context();
+    let hook_ctx = collect_hook_env_context(&raw);
     if let HookFilterDecision::Ignore(reason) = should_track_hook(&hook_ctx) {
         if parse_env_truthy(env::var("AGENTLEMAN_DEBUG").ok().as_deref()) {
             eprintln!(
@@ -1647,7 +1650,13 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let pane = detect_kukka_pane();
+    let is_codex_app_server = hook_ctx.host.name.as_deref() == Some("codex")
+        && is_codex_app_server_args(&hook_ctx.host.args);
+    let pane = if is_codex_app_server {
+        extract_hook_cwd(&raw).and_then(|cwd| platform::find_codex_tui_kukka_pane(&cwd))
+    } else {
+        detect_kukka_pane()
+    };
     let host_pid = hook_ctx.host.pid;
 
     match action {
@@ -1971,8 +1980,10 @@ fn run_install(
 
         // Claude Code (~/.claude/settings.json)
         let claude_dir = env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".claude"));
+            .unwrap_or_else(|| home.join(".claude"));
         if claude_dir.exists() {
             any_hook = true;
             let settings_path = claude_dir.join("settings.json");
@@ -1988,9 +1999,40 @@ fn run_install(
             }
         }
 
+        // Codex CLI (~/.codex/hooks.json)
+        let codex_dir = env::var("CODEX_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        if codex_dir.exists() {
+            any_hook = true;
+            let hooks_path = codex_dir.join("hooks.json");
+            let existing = fs::read_to_string(&hooks_path).ok();
+            match merge_codex_hooks_json(existing.as_deref(), &binary)
+                .and_then(|out| write_atomic(&hooks_path, &out).map(|()| out))
+            {
+                Ok(out) => {
+                    println!("  hooks    configured codex ({})", hooks_path.display());
+                    let changed = existing.as_deref() != Some(out.as_str());
+                    let config_toml =
+                        fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+                    if changed || !codex_config_has_trusted_hooks(&config_toml, &hooks_path) {
+                        println!(
+                            "  hooks    note: approve Codex hooks once in Codex TUI (/hooks or startup prompt)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  hooks    codex error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+
         if !any_hook {
             println!(
-                "  hooks    no supported agent config directory found (~/.gemini or ~/.claude)"
+                "  hooks    no supported agent config directory found (~/.gemini, ~/.claude, or ~/.codex)"
             );
         }
     }
@@ -2040,8 +2082,10 @@ fn run_uninstall(remove_service: bool, remove_hooks: bool) -> ExitCode {
         }
 
         let claude_dir = env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".claude"));
+            .unwrap_or_else(|| home.join(".claude"));
         let claude_settings = claude_dir.join("settings.json");
         if claude_settings.exists() {
             match fs::read_to_string(&claude_settings)
@@ -2055,6 +2099,39 @@ fn run_uninstall(remove_service: bool, remove_hooks: bool) -> ExitCode {
                 ),
                 Err(e) => {
                     eprintln!("  hooks    claude error: {e}");
+                    had_error = true;
+                }
+            }
+        }
+
+        let codex_dir = env::var("CODEX_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        let codex_hooks = codex_dir.join("hooks.json");
+        if codex_hooks.exists() {
+            match fs::read_to_string(&codex_hooks)
+                .map_err(|e| format!("read failed: {e}"))
+                .and_then(|raw| remove_codex_hooks_json(&raw))
+            {
+                Ok(Some(updated)) => {
+                    if let Err(e) = write_atomic(&codex_hooks, &updated) {
+                        eprintln!("  hooks    codex error: {e}");
+                        had_error = true;
+                    } else {
+                        println!(
+                            "  hooks    removed agentleman from {}",
+                            codex_hooks.display()
+                        );
+                    }
+                }
+                Ok(None) => {
+                    let _ = fs::remove_file(&codex_hooks);
+                    println!("  hooks    removed {}", codex_hooks.display());
+                }
+                Err(e) => {
+                    eprintln!("  hooks    codex error: {e}");
                     had_error = true;
                 }
             }
