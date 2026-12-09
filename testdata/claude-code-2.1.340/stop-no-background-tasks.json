@@ -1,0 +1,13 @@
+{
+  "session_id": "08042131-5d52-41de-88bc-a4eaf5ece362",
+  "cwd": "/home/user/tmp/hooktest",
+  "prompt_id": "bcc452fa-978c-41a6-ad65-053dec897afa",
+  "permission_mode": "default",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "background_tasks": [],
+  "session_crons": []
+}

@@ -447,6 +447,35 @@ fn short_label_from_path(path: &str) -> Option<String> {
     Some(sanitize_field(name))
 }
 
+/// Claude Code wraps subagent hand-backs and other machine messages in these elements and
+/// submits them as a prompt. They are not text from the user.
+fn is_agent_envelope(prompt: &str) -> bool {
+    [
+        "<agent-message",
+        "<task-notification",
+        "<cross-session-message",
+    ]
+    .iter()
+    .any(|prefix| prompt.starts_with(prefix))
+}
+
+/// Shell commands and monitors can run without end, so only subagents and workflows keep
+/// the session active. Field of the Claude Code `Stop` payload.
+fn has_running_subagent(payload: &Map<String, Value>) -> bool {
+    payload
+        .get("background_tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|tasks| {
+            tasks.iter().any(|task| {
+                task.get("status").and_then(Value::as_str) == Some("running")
+                    && matches!(
+                        task.get("type").and_then(Value::as_str),
+                        Some("subagent" | "workflow")
+                    )
+            })
+        })
+}
+
 pub fn sanitize_field(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -592,7 +621,8 @@ pub fn parse_hook_payload(
                 .or_else(|| m.get("prompt"))
                 .and_then(Value::as_str)
         })
-        .and_then(|s| truncate_snippet(s, 90));
+        .and_then(|s| truncate_snippet(s, 90))
+        .filter(|s| !is_agent_envelope(s));
 
     match event {
         HookEvent::Start => HookAction::Start {
@@ -623,9 +653,11 @@ pub fn parse_hook_payload(
                 .and_then(|m| m.get("fullyIdle").and_then(Value::as_bool))
                 .unwrap_or(true);
 
-            // If agy pauses a turn while background tasks/subagents are still running,
+            // If agy or Claude Code ends a turn while a subagent still runs in the background,
             // keep the agent active instead of stopping and suspending prematurely.
-            if !fully_idle && outcome == AgentOutcome::Done {
+            if (!fully_idle || obj.is_some_and(has_running_subagent))
+                && outcome == AgentOutcome::Done
+            {
                 HookAction::KeepAlive {
                     id,
                     label,
@@ -2295,6 +2327,236 @@ mod tests {
         assert_eq!(c_after["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert!(c_after["hooks"].get("UserPromptSubmit").is_none());
         assert!(c_after.get("statusLine").is_some());
+    }
+
+    const CLAUDE_USER_PROMPT: &str =
+        include_str!("../testdata/claude-code-2.1.340/user-prompt-submit.json");
+    const CLAUDE_HAND_BACK_PROMPT: &str =
+        include_str!("../testdata/claude-code-2.1.340/user-prompt-hand-back.json");
+    const CLAUDE_STOP_RUNNING_SUBAGENT: &str =
+        include_str!("../testdata/claude-code-2.1.340/stop-running-subagent.json");
+    const CLAUDE_STOP_NO_BACKGROUND_TASKS: &str =
+        include_str!("../testdata/claude-code-2.1.340/stop-no-background-tasks.json");
+
+    fn claude_prompt_payload(prompt: &str) -> String {
+        json!({
+            "session_id": "sess-1",
+            "cwd": "/home/user/hooktest",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": prompt,
+        })
+        .to_string()
+    }
+
+    fn claude_stop_payload(background_tasks: Value) -> String {
+        json!({
+            "session_id": "sess-1",
+            "cwd": "/home/user/hooktest",
+            "hook_event_name": "Stop",
+            "background_tasks": background_tasks,
+        })
+        .to_string()
+    }
+
+    fn parsed_detail(action: HookAction) -> Option<String> {
+        match action {
+            HookAction::Start { detail, .. }
+            | HookAction::KeepAlive { detail, .. }
+            | HookAction::Stop { detail, .. } => detail,
+        }
+    }
+
+    #[test]
+    fn agent_envelope_prompt_gives_no_detail() {
+        let hand_back = parse_hook_payload(CLAUDE_HAND_BACK_PROMPT, HookEvent::Start, None);
+        assert_eq!(
+            hand_back,
+            HookAction::Start {
+                id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
+                label: "hooktest".into(),
+                source: "claude".into(),
+                detail: None,
+            }
+        );
+
+        for prompt in [
+            r#"<agent-message from="a48e023a102feb3d0"> [Subagent hand-back] done"#,
+            "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+            r#"<cross-session-message from="other"> hello"#,
+            "  \n\t<agent-message from=\"a1\"> done",
+        ] {
+            let action = parse_hook_payload(&claude_prompt_payload(prompt), HookEvent::Start, None);
+            assert_eq!(parsed_detail(action), None, "prompt: {prompt:?}");
+        }
+    }
+
+    #[test]
+    fn usual_prompt_keeps_its_detail() {
+        let raw: Value = serde_json::from_str(CLAUDE_USER_PROMPT).unwrap();
+        let prompt = raw["prompt"].as_str().unwrap();
+        let action = parse_hook_payload(CLAUDE_USER_PROMPT, HookEvent::Start, None);
+        assert_eq!(parsed_detail(action), truncate_snippet(prompt, 90));
+
+        let quoted = r#"Explain why <agent-message from="a1"> shows in the body"#;
+        let action = parse_hook_payload(&claude_prompt_payload(quoted), HookEvent::Start, None);
+        assert_eq!(parsed_detail(action).as_deref(), Some(quoted));
+    }
+
+    #[test]
+    fn stop_with_running_subagent_or_workflow_keeps_the_session_active() {
+        assert_eq!(
+            parse_hook_payload(CLAUDE_STOP_RUNNING_SUBAGENT, HookEvent::Stop, None),
+            HookAction::KeepAlive {
+                id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
+                label: "hooktest".into(),
+                source: "claude".into(),
+                detail: None,
+            }
+        );
+
+        let workflow = claude_stop_payload(json!([
+            {"id": "w1", "type": "shell", "status": "running"},
+            {"id": "w2", "type": "workflow", "status": "running"}
+        ]));
+        assert!(matches!(
+            parse_hook_payload(&workflow, HookEvent::Stop, None),
+            HookAction::KeepAlive { .. }
+        ));
+    }
+
+    #[test]
+    fn stop_without_running_subagent_stops_the_session() {
+        assert_eq!(
+            parse_hook_payload(CLAUDE_STOP_NO_BACKGROUND_TASKS, HookEvent::Stop, None),
+            HookAction::Stop {
+                id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
+                label: "hooktest".into(),
+                source: "claude".into(),
+                detail: None,
+                outcome: AgentOutcome::Done,
+            }
+        );
+
+        let payloads = [
+            claude_stop_payload(json!([{"id": "s1", "type": "shell", "status": "running"}])),
+            claude_stop_payload(json!([{"id": "m1", "type": "monitor", "status": "running"}])),
+            claude_stop_payload(json!([{"id": "a1", "type": "subagent", "status": "completed"}])),
+            json!({"session_id": "sess-1", "hook_event_name": "Stop"}).to_string(),
+        ];
+        for raw in payloads {
+            assert!(
+                matches!(
+                    parse_hook_payload(&raw, HookEvent::Stop, None),
+                    HookAction::Stop {
+                        outcome: AgentOutcome::Done,
+                        ..
+                    }
+                ),
+                "payload: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_with_error_stops_the_session_also_with_running_subagent() {
+        let raw = json!({
+            "session_id": "sess-1",
+            "hook_event_name": "Stop",
+            "error": "API error",
+            "background_tasks": [{"id": "a1", "type": "subagent", "status": "running"}],
+        })
+        .to_string();
+        assert!(matches!(
+            parse_hook_payload(&raw, HookEvent::Stop, None),
+            HookAction::Stop {
+                outcome: AgentOutcome::Error,
+                ..
+            }
+        ));
+    }
+
+    /// Gives a hook payload to the bookkeeper as the daemon does. Returns the effects of a stop.
+    fn deliver_hook(
+        bk: &mut Bookkeeper,
+        secs: u64,
+        raw: &str,
+        event: HookEvent,
+        lid_closed: bool,
+    ) -> Option<StopEffects> {
+        let now = Duration::from_secs(secs);
+        match parse_hook_payload(raw, event, None) {
+            HookAction::Start {
+                id,
+                label,
+                source,
+                detail,
+            }
+            | HookAction::KeepAlive {
+                id,
+                label,
+                source,
+                detail,
+            } => {
+                bk.on_start(now, id, label, source, detail, None, None, lid_closed);
+                None
+            }
+            HookAction::Stop {
+                id,
+                label,
+                source,
+                detail,
+                outcome,
+            } => Some(bk.on_stop(now, &id, &label, &source, detail, None, outcome, lid_closed)),
+        }
+    }
+
+    #[test]
+    fn background_subagent_hand_back_gives_one_stop_with_the_user_prompt() {
+        let mut bk = test_bookkeeper();
+        let mut deliver = |secs, raw, event| deliver_hook(&mut bk, secs, raw, event, false);
+
+        assert!(deliver(0, CLAUDE_USER_PROMPT, HookEvent::Start).is_none());
+        assert!(deliver(5, CLAUDE_STOP_RUNNING_SUBAGENT, HookEvent::Stop).is_none());
+        assert!(deliver(40, CLAUDE_HAND_BACK_PROMPT, HookEvent::Start).is_none());
+        let stop = deliver(52, CLAUDE_STOP_NO_BACKGROUND_TASKS, HookEvent::Stop)
+            .expect("the turn after the hand-back stops the session");
+
+        let raw: Value = serde_json::from_str(CLAUDE_USER_PROMPT).unwrap();
+        let user_prompt = truncate_snippet(raw["prompt"].as_str().unwrap(), 90);
+        assert!(stop.was_tracked);
+        assert_eq!(stop.detail, user_prompt);
+        assert_eq!(stop.duration, Some(Duration::from_secs(52)));
+        assert_eq!(stop.remaining_active, 0);
+        assert_eq!(bk.recent_finished().len(), 1);
+    }
+
+    #[test]
+    fn background_subagent_keeps_the_guard_with_the_lid_closed() {
+        let mut bk = test_bookkeeper();
+        deliver_hook(&mut bk, 0, CLAUDE_USER_PROMPT, HookEvent::Start, true);
+        deliver_hook(
+            &mut bk,
+            5,
+            CLAUDE_STOP_RUNNING_SUBAGENT,
+            HookEvent::Stop,
+            true,
+        );
+
+        assert!(bk.should_hold_guard(true, 0));
+        let tick = bk.tick(Duration::from_secs(5 + 30), true, |_| true);
+        assert!(!tick.suspend_idle);
+        assert!(bk.is_active("08042131-5d52-41de-88bc-a4eaf5ece362"));
+
+        deliver_hook(&mut bk, 40, CLAUDE_HAND_BACK_PROMPT, HookEvent::Start, true);
+        let stop = deliver_hook(
+            &mut bk,
+            52,
+            CLAUDE_STOP_NO_BACKGROUND_TASKS,
+            HookEvent::Stop,
+            true,
+        )
+        .expect("the turn after the hand-back stops the session");
+        assert!(stop.started_idle_countdown);
     }
 
     #[test]

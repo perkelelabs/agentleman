@@ -1524,6 +1524,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
                 None,
                 pane,
                 *pid,
+                false,
                 Duration::from_millis(500),
             ) {
                 Ok(resp) => {
@@ -1714,6 +1715,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         }
     }
 
+    let keep_alive = matches!(action, HookAction::KeepAlive { .. });
     match action {
         HookAction::Start {
             id,
@@ -1734,6 +1736,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 detail.as_deref(),
                 pane,
                 host_pid,
+                keep_alive,
                 Duration::from_millis(250),
             );
         }

@@ -172,6 +172,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             detail,
                             kukka_pane,
                             pid,
+                            keep_alive,
                             reply,
                         } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
@@ -203,6 +204,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 thread::spawn(move || {
                                     platform::dismiss_kukka_notification(&nid);
                                 });
+                            }
+                            if keep_alive {
+                                eprintln!(
+                                    "[agentleman-daemon] keep-alive [{source}] {label} ({id}): background work still runs"
+                                );
                             }
                             if eff.canceled_idle_countdown {
                                 eprintln!(

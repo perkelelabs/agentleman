@@ -1,0 +1,8 @@
+{
+  "session_id": "08042131-5d52-41de-88bc-a4eaf5ece362",
+  "cwd": "/home/user/tmp/hooktest",
+  "prompt_id": "795cb1fc-c338-465a-a576-06376e491b98",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "\"Käynnistä taustalle aliagentti, joka ajaa Bash-komennon touch ~/tmp/hooktest/from-subagent. Älä aja komentoa itse"
+}

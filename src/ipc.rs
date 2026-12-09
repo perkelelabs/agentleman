@@ -39,6 +39,7 @@ pub enum IpcRequest {
         detail: Option<String>,
         kukka_pane: Option<u64>,
         pid: Option<u32>,
+        keep_alive: bool,
         reply: SyncSender<String>,
     },
     Stop {
@@ -183,6 +184,10 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .filter(|s| !s.trim().is_empty());
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+            let keep_alive = val
+                .get("keep_alive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             if tx
                 .send(IpcRequest::Start {
@@ -192,6 +197,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     detail,
                     kukka_pane,
                     pid,
+                    keep_alive,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -324,6 +330,7 @@ pub fn send_start(
     detail: Option<&str>,
     kukka_pane: Option<u64>,
     pid: Option<u32>,
+    keep_alive: bool,
     timeout: Duration,
 ) -> Result<Value, String> {
     send_request_to(
@@ -336,6 +343,7 @@ pub fn send_start(
             "detail": detail,
             "kukka_pane": kukka_pane,
             "pid": pid,
+            "keep_alive": keep_alive,
         }),
         timeout,
     )

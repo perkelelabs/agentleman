@@ -1,0 +1,21 @@
+{
+  "session_id": "08042131-5d52-41de-88bc-a4eaf5ece362",
+  "cwd": "/home/user/tmp/hooktest",
+  "prompt_id": "795cb1fc-c338-465a-a576-06376e491b98",
+  "permission_mode": "default",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "background_tasks": [
+    {
+      "id": "ab09a1fed4d275faf",
+      "type": "subagent",
+      "status": "running",
+      "description": "Touch hooktest file",
+      "agent_type": "general-purpose"
+    }
+  ],
+  "session_crons": []
+}
