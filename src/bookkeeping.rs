@@ -986,7 +986,11 @@ pub fn codex_effective_cwd(args: &[String], proc_cwd: Option<&Path>) -> Option<P
             if p.is_absolute() {
                 Some(p.to_path_buf())
             } else {
-                Some(proc_cwd.map(|base| base.join(p)).unwrap_or_else(|| p.to_path_buf()))
+                Some(
+                    proc_cwd
+                        .map(|base| base.join(p))
+                        .unwrap_or_else(|| p.to_path_buf()),
+                )
             }
         }
         _ => proc_cwd.map(Path::to_path_buf),
@@ -1141,8 +1145,14 @@ fn is_known_claude_boolean_flag(arg: &str) -> bool {
 fn is_claude_variadic_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--add-dir" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
-            | "--disallowed-tools" | "--mcp-config" | "--plugin-dir" | "--betas"
+        "--add-dir"
+            | "--allowedTools"
+            | "--allowed-tools"
+            | "--disallowedTools"
+            | "--disallowed-tools"
+            | "--mcp-config"
+            | "--plugin-dir"
+            | "--betas"
     )
 }
 
@@ -1714,9 +1724,7 @@ pub fn parse_codex_rollout_meta(line: &str) -> Option<CodexRolloutMeta> {
         None => true,
     };
     let source_ok = match payload.get("source") {
-        Some(Value::String(s)) => {
-            !s.eq_ignore_ascii_case("exec") && !s.eq_ignore_ascii_case("mcp")
-        }
+        Some(Value::String(s)) => !s.eq_ignore_ascii_case("exec") && !s.eq_ignore_ascii_case("mcp"),
         Some(Value::Object(_)) => false,
         _ => true,
     };
@@ -1778,10 +1786,7 @@ impl CodexRolloutParser {
         match event_type {
             "task_started" => {
                 if let Some(attr) = payload.get("turn_attribution").and_then(Value::as_object) {
-                    if attr
-                        .get("parent_turn_id")
-                        .is_some_and(|v| !v.is_null())
-                    {
+                    if attr.get("parent_turn_id").is_some_and(|v| !v.is_null()) {
                         return None;
                     }
                     if let Some(trigger) = attr.get("turn_trigger").and_then(Value::as_str) {
@@ -2788,10 +2793,7 @@ mod tests {
             fresh_val["hooks"]["Interrupt"][0]["hooks"][0]["command"],
             "/home/u/.local/bin/agentleman hook stop --source codex"
         );
-        assert_eq!(
-            fresh_val["hooks"]["Interrupt"][0]["hooks"][0]["timeout"],
-            3
-        );
+        assert_eq!(fresh_val["hooks"]["Interrupt"][0]["hooks"][0]["timeout"], 3);
         // Removing from a file containing only agentleman returns None so the file can be deleted
         assert_eq!(remove_codex_hooks_json(&fresh).unwrap(), None);
 
@@ -2859,7 +2861,8 @@ mod tests {
         let token_line = r#"{"type":"event_msg","payload":{"type":"token_count","info":{}}}"#;
         assert_eq!(p.feed_line(token_line), None);
 
-        let abort_line = r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
+        let abort_line =
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
         assert_eq!(
             p.feed_line(abort_line),
             Some(CodexRolloutEvent::StopIfActive {

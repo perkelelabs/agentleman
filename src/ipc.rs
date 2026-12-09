@@ -597,9 +597,7 @@ pub fn send_kukka_set_restore_command(
     if let Some(path) = fallback {
         return send_kukka_set_restore_command_to(path, pane, pid, command, timeout);
     }
-    Err(format!(
-        "pane {pane} not found on any live kukka socket"
-    ))
+    Err(format!("pane {pane} not found on any live kukka socket"))
 }
 
 fn send_kukka_set_restore_command_to(

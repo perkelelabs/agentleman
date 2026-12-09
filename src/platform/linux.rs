@@ -2214,7 +2214,11 @@ pub fn start_codex_rollout_watcher(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join(".codex")))?;
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })?;
     if !codex_home.is_dir() {
         return None;
     }
@@ -2255,7 +2259,11 @@ pub fn start_codex_rollout_watcher(
 
                 loop {
                     let n = unsafe {
-                        libc::read(watcher.fd.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                        libc::read(
+                            watcher.fd.0,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
                     };
                     if n <= 0 {
                         break;
