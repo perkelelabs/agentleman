@@ -42,6 +42,29 @@ impl AgentOutcome {
     }
 }
 
+/// One turn of an agent session, as its hooks report it. `id` identifies the session,
+/// `label` is the name of the working directory and `detail` is the prompt of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurn {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub detail: Option<String>,
+    pub prompt_id: Option<String>,
+}
+
+impl AgentTurn {
+    pub fn new(id: &str, label: &str, source: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            source: source.to_string(),
+            detail: None,
+            prompt_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEntry {
     pub id: String,
@@ -178,16 +201,19 @@ impl Bookkeeper {
     pub fn on_start(
         &mut self,
         now: Duration,
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
+        turn: AgentTurn,
         kukka_pane: Option<u64>,
         pid: Option<u32>,
         keep_alive: bool,
         lid_closed: bool,
     ) -> StartEffects {
+        let AgentTurn {
+            id,
+            label,
+            source,
+            detail,
+            prompt_id,
+        } = turn;
         let canceled_idle_countdown = self.idle_since.take().is_some();
         if !lid_closed {
             self.safety_tripped = false;
@@ -263,16 +289,20 @@ impl Bookkeeper {
     pub fn on_stop(
         &mut self,
         now: Duration,
-        id: &str,
-        fallback_label: &str,
-        fallback_source: &str,
-        detail: Option<String>,
-        prompt_id: Option<String>,
+        turn: AgentTurn,
         kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         lid_closed: bool,
     ) -> StopEffects {
-        let removed = self.active.remove(id);
+        // The label and source of the turn are used only when the session has no entry.
+        let AgentTurn {
+            id,
+            label: fallback_label,
+            source: fallback_source,
+            detail,
+            prompt_id,
+        } = turn;
+        let removed = self.active.remove(&id);
         let was_tracked = removed.is_some();
         let remaining_active = self.active.len();
 
@@ -288,10 +318,10 @@ impl Bookkeeper {
             ),
             None => {
                 let (queued, previous_stop) =
-                    self.take_queued_prompt(id, prompt_id.as_deref()).unzip();
+                    self.take_queued_prompt(&id, prompt_id.as_deref()).unzip();
                 (
-                    fallback_label.to_string(),
-                    fallback_source.to_string(),
+                    fallback_label,
+                    fallback_source,
                     detail.or(queued),
                     kukka_pane,
                     previous_stop.map(|since| now.saturating_sub(since)),
@@ -302,7 +332,7 @@ impl Bookkeeper {
 
         if was_tracked || outcome != AgentOutcome::Canceled {
             self.recent.push_front(FinishedAgent {
-                id: id.to_string(),
+                id,
                 label: label.clone(),
                 source: source.clone(),
                 detail: resolved_detail.clone(),
@@ -474,26 +504,10 @@ pub enum HookEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookAction {
-    Start {
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
-    },
-    KeepAlive {
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
-    },
+    Start(AgentTurn),
+    KeepAlive(AgentTurn),
     Stop {
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
+        turn: AgentTurn,
         outcome: AgentOutcome,
     },
     NeedsInput {
@@ -707,14 +721,15 @@ pub fn parse_hook_payload(
         .map(sanitize_field)
         .filter(|s| !s.is_empty());
 
+    let turn = AgentTurn {
+        id,
+        label,
+        source: inferred_source,
+        detail,
+        prompt_id,
+    };
     match event {
-        HookEvent::Start => HookAction::Start {
-            id,
-            label,
-            source: inferred_source,
-            detail,
-            prompt_id,
-        },
+        HookEvent::Start => HookAction::Start(turn),
         HookEvent::Stop => {
             let outcome = if hook_event_name.is_some_and(|e| e.eq_ignore_ascii_case("interrupt")) {
                 AgentOutcome::Canceled
@@ -742,28 +757,15 @@ pub fn parse_hook_payload(
             if (!fully_idle || obj.is_some_and(has_running_subagent))
                 && outcome == AgentOutcome::Done
             {
-                HookAction::KeepAlive {
-                    id,
-                    label,
-                    source: inferred_source,
-                    detail,
-                    prompt_id,
-                }
+                HookAction::KeepAlive(turn)
             } else {
-                HookAction::Stop {
-                    id,
-                    label,
-                    source: inferred_source,
-                    detail,
-                    prompt_id,
-                    outcome,
-                }
+                HookAction::Stop { turn, outcome }
             }
         }
         HookEvent::NeedsInput => HookAction::NeedsInput {
-            id,
-            label,
-            source: inferred_source,
+            id: turn.id,
+            label: turn.label,
+            source: turn.source,
             message: obj
                 .and_then(|m| m.get("message").and_then(Value::as_str))
                 .and_then(|s| truncate_snippet(s, 90)),
@@ -1996,11 +1998,10 @@ mod tests {
 
         let s1 = bk.on_start(
             Duration::from_secs(10),
-            "conv-1".into(),
-            "agentleman".into(),
-            "agy".into(),
-            Some("Fix tests".into()),
-            None,
+            AgentTurn {
+                detail: Some("Fix tests".into()),
+                ..AgentTurn::new("conv-1", "agentleman", "agy")
+            },
             Some(80),
             None,
             false,
@@ -2013,11 +2014,7 @@ mod tests {
         // Repeated PreInvocation refreshes last_seen without duplicating
         let s2 = bk.on_start(
             Duration::from_secs(25),
-            "conv-1".into(),
-            "agentleman".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("conv-1", "agentleman", "agy"),
             None,
             None,
             false,
@@ -2036,11 +2033,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         bk.on_start(
             Duration::from_secs(0),
-            "a".into(),
-            "repo-a".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("a", "repo-a", "agy"),
             Some(12),
             None,
             false,
@@ -2048,11 +2041,7 @@ mod tests {
         );
         bk.on_start(
             Duration::from_secs(5),
-            "b".into(),
-            "repo-b".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("b", "repo-b", "agy"),
             Some(34),
             None,
             false,
@@ -2062,11 +2051,7 @@ mod tests {
         // Lid closes, agent a finishes -> AgentDone, stays awake, no idle countdown yet
         let eff1 = bk.on_stop(
             Duration::from_secs(40),
-            "a",
-            "repo-a",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("a", "repo-a", "agy"),
             None,
             AgentOutcome::Done,
             true,
@@ -2082,11 +2067,7 @@ mod tests {
         // Agent b finishes -> AllAgentsDone + starts 30s idle countdown
         let eff2 = bk.on_stop(
             Duration::from_secs(50),
-            "b",
-            "repo-b",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("b", "repo-b", "agy"),
             None,
             AgentOutcome::Done,
             true,
@@ -2118,11 +2099,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         bk.on_start(
             Duration::from_secs(0),
-            "a".into(),
-            "repo".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("a", "repo", "agy"),
             None,
             None,
             false,
@@ -2130,11 +2107,7 @@ mod tests {
         );
         let eff = bk.on_stop(
             Duration::from_secs(10),
-            "a",
-            "repo",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("a", "repo", "agy"),
             None,
             AgentOutcome::Done,
             true,
@@ -2144,11 +2117,7 @@ mod tests {
         // New agent arrives during grace window -> cancels countdown
         let s = bk.on_start(
             Duration::from_secs(20),
-            "b".into(),
-            "repo".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("b", "repo", "agy"),
             None,
             None,
             false,
@@ -2160,11 +2129,7 @@ mod tests {
         // Stop b -> restarts countdown, then user opens lid -> cancels and releases guard
         bk.on_stop(
             Duration::from_secs(30),
-            "b",
-            "repo",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("b", "repo", "agy"),
             None,
             AgentOutcome::Done,
             true,
@@ -2180,11 +2145,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         let eff = bk.on_stop(
             Duration::from_secs(15),
-            "unknown-id",
-            "proj",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("unknown-id", "proj", "agy"),
             None,
             AgentOutcome::Done,
             true,
@@ -2200,11 +2161,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         bk.on_start(
             Duration::ZERO,
-            "a".into(),
-            "x".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("a", "x", "agy"),
             None,
             None,
             false,
@@ -2212,11 +2169,7 @@ mod tests {
         );
         let eff = bk.on_stop(
             Duration::from_secs(5),
-            "a",
-            "x",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("a", "x", "agy"),
             None,
             AgentOutcome::Canceled,
             false,
@@ -2226,11 +2179,7 @@ mod tests {
 
         bk.on_start(
             Duration::from_secs(10),
-            "b".into(),
-            "x".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("b", "x", "agy"),
             None,
             None,
             false,
@@ -2238,11 +2187,7 @@ mod tests {
         );
         let eff_err = bk.on_stop(
             Duration::from_secs(15),
-            "b",
-            "x",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("b", "x", "agy"),
             None,
             AgentOutcome::Error,
             false,
@@ -2255,11 +2200,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         bk.on_start(
             Duration::ZERO,
-            "a".into(),
-            "x".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("a", "x", "agy"),
             None,
             None,
             false,
@@ -2280,11 +2221,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         bk.on_start(
             Duration::from_secs(0),
-            "with-pid".into(),
-            "build".into(),
-            "cli".into(),
-            None,
-            None,
+            AgentTurn::new("with-pid", "build", "cli"),
             None,
             Some(9999),
             false,
@@ -2292,11 +2229,7 @@ mod tests {
         );
         bk.on_start(
             Duration::from_secs(10),
-            "no-pid".into(),
-            "agy-job".into(),
-            "agy".into(),
-            None,
-            None,
+            AgentTurn::new("no-pid", "agy-job", "agy"),
             None,
             None,
             false,
@@ -2327,13 +2260,13 @@ mod tests {
         }"#;
         assert_eq!(
             parse_hook_payload(agy_start, HookEvent::Start, Some("agy")),
-            HookAction::Start {
+            HookAction::Start(AgentTurn {
                 id: "bfa1bf62-aa1b-42c4-aed8-067650ee423d".into(),
                 label: "agentleman".into(),
                 source: "agy".into(),
                 detail: Some("Fix the failing unit test".into()),
                 prompt_id: None,
-            }
+            })
         );
 
         // fullyIdle = false keeps agent active
@@ -2345,13 +2278,13 @@ mod tests {
         }"#;
         assert_eq!(
             parse_hook_payload(agy_wait, HookEvent::Stop, Some("agy")),
-            HookAction::KeepAlive {
+            HookAction::KeepAlive(AgentTurn {
                 id: "c1".into(),
                 label: "agentleman".into(),
                 source: "agy".into(),
                 detail: None,
                 prompt_id: None,
-            }
+            })
         );
 
         let agy_done = r#"{
@@ -2364,11 +2297,13 @@ mod tests {
         assert_eq!(
             parse_hook_payload(agy_done, HookEvent::Stop, Some("agy")),
             HookAction::Stop {
-                id: "c1".into(),
-                label: "agentleman".into(),
-                source: "agy".into(),
-                detail: Some("Add desktop notification".into()),
-                prompt_id: None,
+                turn: AgentTurn {
+                    id: "c1".into(),
+                    label: "agentleman".into(),
+                    source: "agy".into(),
+                    detail: Some("Add desktop notification".into()),
+                    prompt_id: None,
+                },
                 outcome: AgentOutcome::Done,
             }
         );
@@ -2381,11 +2316,13 @@ mod tests {
         assert_eq!(
             parse_hook_payload(claude_stop, HookEvent::Stop, None),
             HookAction::Stop {
-                id: "sess-42".into(),
-                label: "lapmode".into(),
-                source: "claude".into(),
-                detail: None,
-                prompt_id: None,
+                turn: AgentTurn {
+                    id: "sess-42".into(),
+                    label: "lapmode".into(),
+                    source: "claude".into(),
+                    detail: None,
+                    prompt_id: None,
+                },
                 outcome: AgentOutcome::Done,
             }
         );
@@ -2569,9 +2506,9 @@ mod tests {
 
     fn parsed_detail(action: HookAction) -> Option<String> {
         match action {
-            HookAction::Start { detail, .. }
-            | HookAction::KeepAlive { detail, .. }
-            | HookAction::Stop { detail, .. } => detail,
+            HookAction::Start(turn)
+            | HookAction::KeepAlive(turn)
+            | HookAction::Stop { turn, .. } => turn.detail,
             HookAction::NeedsInput { .. } => panic!("a needs-input action has no detail"),
         }
     }
@@ -2581,13 +2518,13 @@ mod tests {
         let hand_back = parse_hook_payload(CLAUDE_HAND_BACK_PROMPT, HookEvent::Start, None);
         assert_eq!(
             hand_back,
-            HookAction::Start {
+            HookAction::Start(AgentTurn {
                 id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
                 label: "hooktest".into(),
                 source: "claude".into(),
                 detail: None,
                 prompt_id: Some("bcc452fa-978c-41a6-ad65-053dec897afa".into()),
-            }
+            })
         );
 
         for prompt in [
@@ -2617,13 +2554,13 @@ mod tests {
     fn stop_with_running_subagent_or_workflow_keeps_the_session_active() {
         assert_eq!(
             parse_hook_payload(CLAUDE_STOP_RUNNING_SUBAGENT, HookEvent::Stop, None),
-            HookAction::KeepAlive {
+            HookAction::KeepAlive(AgentTurn {
                 id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
                 label: "hooktest".into(),
                 source: "claude".into(),
                 detail: None,
                 prompt_id: Some("795cb1fc-c338-465a-a576-06376e491b98".into()),
-            }
+            })
         );
 
         let workflow = claude_stop_payload(json!([
@@ -2632,7 +2569,7 @@ mod tests {
         ]));
         assert!(matches!(
             parse_hook_payload(&workflow, HookEvent::Stop, None),
-            HookAction::KeepAlive { .. }
+            HookAction::KeepAlive(_)
         ));
     }
 
@@ -2641,11 +2578,13 @@ mod tests {
         assert_eq!(
             parse_hook_payload(CLAUDE_STOP_NO_BACKGROUND_TASKS, HookEvent::Stop, None),
             HookAction::Stop {
-                id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
-                label: "hooktest".into(),
-                source: "claude".into(),
-                detail: None,
-                prompt_id: Some("bcc452fa-978c-41a6-ad65-053dec897afa".into()),
+                turn: AgentTurn {
+                    id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
+                    label: "hooktest".into(),
+                    source: "claude".into(),
+                    detail: None,
+                    prompt_id: Some("bcc452fa-978c-41a6-ad65-053dec897afa".into()),
+                },
                 outcome: AgentOutcome::Done,
             }
         );
@@ -2698,37 +2637,15 @@ mod tests {
     ) -> Option<StopEffects> {
         let now = Duration::from_secs(secs);
         let action = parse_hook_payload(raw, event, None);
-        let keep_alive = matches!(action, HookAction::KeepAlive { .. });
+        let keep_alive = matches!(action, HookAction::KeepAlive(_));
         match action {
-            HookAction::Start {
-                id,
-                label,
-                source,
-                detail,
-                prompt_id,
-            }
-            | HookAction::KeepAlive {
-                id,
-                label,
-                source,
-                detail,
-                prompt_id,
-            } => {
-                bk.on_start(
-                    now, id, label, source, detail, prompt_id, None, None, keep_alive, lid_closed,
-                );
+            HookAction::Start(turn) | HookAction::KeepAlive(turn) => {
+                bk.on_start(now, turn, None, None, keep_alive, lid_closed);
                 None
             }
-            HookAction::Stop {
-                id,
-                label,
-                source,
-                detail,
-                prompt_id,
-                outcome,
-            } => Some(bk.on_stop(
-                now, &id, &label, &source, detail, prompt_id, None, outcome, lid_closed,
-            )),
+            HookAction::Stop { turn, outcome } => {
+                Some(bk.on_stop(now, turn, None, outcome, lid_closed))
+            }
             HookAction::NeedsInput { .. } => panic!("the sequence has no needs-input event"),
         }
     }
@@ -2832,9 +2749,9 @@ mod tests {
 
     fn parsed_prompt_id(action: HookAction) -> Option<String> {
         match action {
-            HookAction::Start { prompt_id, .. }
-            | HookAction::KeepAlive { prompt_id, .. }
-            | HookAction::Stop { prompt_id, .. } => prompt_id,
+            HookAction::Start(turn)
+            | HookAction::KeepAlive(turn)
+            | HookAction::Stop { turn, .. } => turn.prompt_id,
             HookAction::NeedsInput { .. } => panic!("a needs-input action has no prompt_id"),
         }
     }
@@ -2842,14 +2759,14 @@ mod tests {
     #[test]
     fn claude_payload_gives_the_prompt_id() {
         let start = parse_hook_payload(SEPARATE_QUEUED_PROMPT, HookEvent::Start, None);
-        assert!(matches!(start, HookAction::Start { .. }));
+        assert!(matches!(start, HookAction::Start(_)));
         assert_eq!(
             parsed_prompt_id(start).as_deref(),
             Some("78c3f88b-7f7b-4285-9c05-2bfb6d8b6d17")
         );
 
         let keep_alive = parse_hook_payload(CLAUDE_STOP_RUNNING_SUBAGENT, HookEvent::Stop, None);
-        assert!(matches!(keep_alive, HookAction::KeepAlive { .. }));
+        assert!(matches!(keep_alive, HookAction::KeepAlive(_)));
         assert_eq!(
             parsed_prompt_id(keep_alive).as_deref(),
             Some("795cb1fc-c338-465a-a576-06376e491b98")
@@ -3034,11 +2951,10 @@ mod tests {
         for (secs, detail) in [(0, "First prompt"), (10, "Second prompt")] {
             bk.on_start(
                 Duration::from_secs(secs),
-                "conv-1".into(),
-                "agentleman".into(),
-                "agy".into(),
-                Some(detail.into()),
-                None,
+                AgentTurn {
+                    detail: Some(detail.into()),
+                    ..AgentTurn::new("conv-1", "agentleman", "agy")
+                },
                 None,
                 None,
                 false,
@@ -3047,11 +2963,7 @@ mod tests {
         }
         let stop = bk.on_stop(
             Duration::from_secs(20),
-            "conv-1",
-            "agentleman",
-            "agy",
-            None,
-            None,
+            AgentTurn::new("conv-1", "agentleman", "agy"),
             None,
             AgentOutcome::Done,
             false,
@@ -3299,13 +3211,13 @@ mod tests {
         }"#;
         assert_eq!(
             parse_hook_payload(codex_start, HookEvent::Start, Some("auto")),
-            HookAction::Start {
+            HookAction::Start(AgentTurn {
                 id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
                 label: "agentleman".into(),
                 source: "codex".into(),
                 detail: Some("add codex hook support".into()),
                 prompt_id: None,
-            }
+            })
         );
         assert_eq!(
             extract_hook_cwd(codex_start).as_deref(),
@@ -3335,11 +3247,13 @@ mod tests {
         assert_eq!(
             parse_hook_payload(codex_stop, HookEvent::Stop, Some("codex")),
             HookAction::Stop {
-                id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
-                label: "agentleman".into(),
-                source: "codex".into(),
-                detail: None,
-                prompt_id: None,
+                turn: AgentTurn {
+                    id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
+                    label: "agentleman".into(),
+                    source: "codex".into(),
+                    detail: None,
+                    prompt_id: None,
+                },
                 outcome: AgentOutcome::Done,
             }
         );
@@ -3353,11 +3267,13 @@ mod tests {
         assert_eq!(
             parse_hook_payload(codex_interrupt, HookEvent::Stop, None),
             HookAction::Stop {
-                id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
-                label: "agentleman".into(),
-                source: "codex".into(),
-                detail: None,
-                prompt_id: None,
+                turn: AgentTurn {
+                    id: "01a24e24-17ee-7442-8d34-029a8faf1a8f".into(),
+                    label: "agentleman".into(),
+                    source: "codex".into(),
+                    detail: None,
+                    prompt_id: None,
+                },
                 outcome: AgentOutcome::Canceled,
             }
         );
@@ -3671,11 +3587,7 @@ mod tests {
         let mut bk = test_bookkeeper();
         let eff = bk.on_stop(
             Duration::from_secs(5),
-            "already-stopped",
-            "agentleman",
-            "codex",
-            None,
-            None,
+            AgentTurn::new("already-stopped", "agentleman", "codex"),
             None,
             AgentOutcome::Canceled,
             false,

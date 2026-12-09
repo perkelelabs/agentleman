@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::bookkeeping::AgentOutcome;
+use crate::bookkeeping::{AgentOutcome, AgentTurn};
 
 pub fn socket_path() -> PathBuf {
     if let Ok(custom) = env::var("AGENTLEMAN_SOCKET") {
@@ -33,22 +33,14 @@ pub fn socket_path() -> PathBuf {
 #[derive(Debug)]
 pub enum IpcRequest {
     Start {
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
+        turn: AgentTurn,
         kukka_pane: Option<u64>,
         pid: Option<u32>,
         keep_alive: bool,
         reply: SyncSender<String>,
     },
     Stop {
-        id: String,
-        label: String,
-        source: String,
-        detail: Option<String>,
-        prompt_id: Option<String>,
+        turn: AgentTurn,
         kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
@@ -172,30 +164,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
 
     match op {
         "start" => {
-            let id = val
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
-            let label = val
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let source = val
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("cli")
-                .to_string();
-            let detail = val
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty());
-            let prompt_id = val
-                .get("prompt_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let turn = parse_turn(&val);
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
             let keep_alive = val
@@ -205,11 +174,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
 
             if tx
                 .send(IpcRequest::Start {
-                    id,
-                    label,
-                    source,
-                    detail,
-                    prompt_id,
+                    turn,
                     kukka_pane,
                     pid,
                     keep_alive,
@@ -222,30 +187,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
             send_reply(write_stream, reply_rx);
         }
         "stop" => {
-            let id = val
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
-            let label = val
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let source = val
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("cli")
-                .to_string();
-            let detail = val
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty());
-            let prompt_id = val
-                .get("prompt_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let turn = parse_turn(&val);
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let outcome = val
                 .get("outcome")
@@ -255,11 +197,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
 
             if tx
                 .send(IpcRequest::Stop {
-                    id,
-                    label,
-                    source,
-                    detail,
-                    prompt_id,
+                    turn,
                     kukka_pane,
                     outcome,
                     reply: reply_tx,
@@ -352,6 +290,19 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
     }
 }
 
+fn parse_turn(val: &Value) -> AgentTurn {
+    let text = |key: &str| val.get(key).and_then(Value::as_str);
+    AgentTurn {
+        id: text("id").unwrap_or("default").to_string(),
+        label: text("label").unwrap_or("").to_string(),
+        source: text("source").unwrap_or("cli").to_string(),
+        detail: text("detail")
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        prompt_id: text("prompt_id").map(str::to_string),
+    }
+}
+
 fn send_reply(mut stream: UnixStream, reply_rx: Receiver<String>) {
     if let Ok(resp) = reply_rx.recv_timeout(Duration::from_secs(2)) {
         let _ = writeln!(stream, "{resp}");
@@ -381,11 +332,7 @@ fn send_request_to(path: &Path, payload: &Value, timeout: Duration) -> Result<Va
 }
 
 pub fn send_start(
-    id: &str,
-    label: &str,
-    source: &str,
-    detail: Option<&str>,
-    prompt_id: Option<&str>,
+    turn: &AgentTurn,
     kukka_pane: Option<u64>,
     pid: Option<u32>,
     keep_alive: bool,
@@ -395,11 +342,11 @@ pub fn send_start(
         &socket_path(),
         &json!({
             "op": "start",
-            "id": id,
-            "label": label,
-            "source": source,
-            "detail": detail,
-            "prompt_id": prompt_id,
+            "id": turn.id,
+            "label": turn.label,
+            "source": turn.source,
+            "detail": turn.detail,
+            "prompt_id": turn.prompt_id,
             "kukka_pane": kukka_pane,
             "pid": pid,
             "keep_alive": keep_alive,
@@ -409,11 +356,7 @@ pub fn send_start(
 }
 
 pub fn send_stop(
-    id: &str,
-    label: &str,
-    source: &str,
-    detail: Option<&str>,
-    prompt_id: Option<&str>,
+    turn: &AgentTurn,
     kukka_pane: Option<u64>,
     outcome: AgentOutcome,
     timeout: Duration,
@@ -422,11 +365,11 @@ pub fn send_stop(
         &socket_path(),
         &json!({
             "op": "stop",
-            "id": id,
-            "label": label,
-            "source": source,
-            "detail": detail,
-            "prompt_id": prompt_id,
+            "id": turn.id,
+            "label": turn.label,
+            "source": turn.source,
+            "detail": turn.detail,
+            "prompt_id": turn.prompt_id,
             "kukka_pane": kukka_pane,
             "outcome": outcome.as_str(),
         }),

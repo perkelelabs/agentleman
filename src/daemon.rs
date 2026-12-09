@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::NetProbeGuard;
 use crate::bookkeeping::{
-    AgentOutcome, Bookkeeper, BookkeeperConfig, build_agent_restore_command,
+    AgentOutcome, AgentTurn, Bookkeeper, BookkeeperConfig, build_agent_restore_command,
     format_needs_input_notification, format_stop_notification, notification_id,
 };
 use crate::common::{WakeConfig, format_duration};
@@ -166,29 +166,18 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     let now = started.elapsed();
                     match req {
                         IpcRequest::Start {
-                            id,
-                            label,
-                            source,
-                            detail,
-                            prompt_id,
+                            turn,
                             kukka_pane,
                             pid,
                             keep_alive,
                             reply,
                         } => {
+                            let AgentTurn {
+                                id, label, source, ..
+                            } = turn.clone();
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
-                            let eff = bookkeeper.on_start(
-                                now,
-                                id.clone(),
-                                label.clone(),
-                                source.clone(),
-                                detail,
-                                prompt_id,
-                                kukka_pane,
-                                pid,
-                                keep_alive,
-                                lid_closed,
-                            );
+                            let eff = bookkeeper
+                                .on_start(now, turn, kukka_pane, pid, keep_alive, lid_closed);
                             let _ = reply.send(
                                 json!({
                                     "ok": true,
@@ -234,20 +223,15 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             );
                         }
                         IpcRequest::Stop {
-                            id,
-                            label,
-                            source,
-                            detail,
-                            prompt_id,
+                            turn,
                             kukka_pane,
                             outcome,
                             reply,
                         } => {
+                            let id = turn.id.clone();
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
-                            let eff = bookkeeper.on_stop(
-                                now, &id, &label, &source, detail, prompt_id, kukka_pane, outcome,
-                                lid_closed,
-                            );
+                            let eff =
+                                bookkeeper.on_stop(now, turn, kukka_pane, outcome, lid_closed);
                             let _ = reply.send(
                                 json!({
                                     "ok": true,
@@ -474,11 +458,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_start(
                                 now,
-                                id.clone(),
-                                label.clone(),
-                                source.clone(),
-                                None,
-                                None,
+                                AgentTurn::new(&id, &label, &source),
                                 pane,
                                 None,
                                 false,
@@ -521,7 +501,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             }
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_stop(
-                                now, &id, &label, &source, None, None, None, outcome, lid_closed,
+                                now,
+                                AgentTurn::new(&id, &label, &source),
+                                None,
+                                outcome,
+                                lid_closed,
                             );
                             let dur_txt = eff
                                 .duration

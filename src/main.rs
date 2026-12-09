@@ -18,11 +18,11 @@ use std::time::{Duration, Instant, SystemTime};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use bookkeeping::{
-    AgentOutcome, BookkeeperConfig, HookAction, HookEnvContext, HookEvent, HookFilterDecision,
-    build_agent_restore_command, codex_config_has_trusted_hooks, extract_hook_cwd,
-    hook_stdout_response, is_codex_app_server_args, kukka_restore_owner_pid, merge_agy_hooks_json,
-    merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy, parse_hook_payload,
-    payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
+    AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
+    HookFilterDecision, build_agent_restore_command, codex_config_has_trusted_hooks,
+    extract_hook_cwd, hook_stdout_response, is_codex_app_server_args, kukka_restore_owner_pid,
+    merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
+    parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
     remove_codex_hooks_json, render_systemd_unit, should_track_hook,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
@@ -1522,11 +1522,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let pane = detect_kukka_pane();
             match ipc::send_start(
-                id,
-                lbl,
-                source,
-                None,
-                None,
+                &AgentTurn::new(id, lbl, source),
                 pane,
                 *pid,
                 false,
@@ -1557,11 +1553,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             let out = AgentOutcome::from(*outcome);
             let pane = detect_kukka_pane();
             match ipc::send_stop(
-                id,
-                lbl,
-                source,
-                None,
-                None,
+                &AgentTurn::new(id, lbl, source),
                 pane,
                 out,
                 Duration::from_millis(500),
@@ -1648,10 +1640,10 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
 
     let action = parse_hook_payload(&raw, event, Some(source));
     let resolved_source = match &action {
-        HookAction::Start { source, .. }
-        | HookAction::KeepAlive { source, .. }
-        | HookAction::Stop { source, .. }
-        | HookAction::NeedsInput { source, .. } => source.clone(),
+        HookAction::Start(turn) | HookAction::KeepAlive(turn) | HookAction::Stop { turn, .. } => {
+            turn.source.clone()
+        }
+        HookAction::NeedsInput { source, .. } => source.clone(),
     };
 
     let hook_ctx = collect_hook_env_context(&raw);
@@ -1702,10 +1694,10 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     };
 
     let (action_id, action_source) = match &action {
-        HookAction::Start { id, source, .. }
-        | HookAction::KeepAlive { id, source, .. }
-        | HookAction::Stop { id, source, .. }
-        | HookAction::NeedsInput { id, source, .. } => (id.as_str(), source.as_str()),
+        HookAction::Start(turn) | HookAction::KeepAlive(turn) | HookAction::Stop { turn, .. } => {
+            (turn.id.as_str(), turn.source.as_str())
+        }
+        HookAction::NeedsInput { id, source, .. } => (id.as_str(), source.as_str()),
     };
     let can_set_restore = if is_codex_app_server {
         codex_tui
@@ -1731,52 +1723,19 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         }
     }
 
-    let keep_alive = matches!(action, HookAction::KeepAlive { .. });
+    let keep_alive = matches!(action, HookAction::KeepAlive(_));
     match action {
-        HookAction::Start {
-            id,
-            label,
-            source,
-            detail,
-            prompt_id,
-        }
-        | HookAction::KeepAlive {
-            id,
-            label,
-            source,
-            detail,
-            prompt_id,
-        } => {
+        HookAction::Start(turn) | HookAction::KeepAlive(turn) => {
             let _ = ipc::send_start(
-                &id,
-                &label,
-                &source,
-                detail.as_deref(),
-                prompt_id.as_deref(),
+                &turn,
                 pane,
                 host_pid,
                 keep_alive,
                 Duration::from_millis(250),
             );
         }
-        HookAction::Stop {
-            id,
-            label,
-            source,
-            detail,
-            prompt_id,
-            outcome,
-        } => {
-            let res = ipc::send_stop(
-                &id,
-                &label,
-                &source,
-                detail.as_deref(),
-                prompt_id.as_deref(),
-                pane,
-                outcome,
-                Duration::from_millis(250),
-            );
+        HookAction::Stop { turn, outcome } => {
+            let res = ipc::send_stop(&turn, pane, outcome, Duration::from_millis(250));
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
                 spawn_detached_sound(match outcome {
                     AgentOutcome::Error => "agent-error",
