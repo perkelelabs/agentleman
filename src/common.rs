@@ -165,6 +165,27 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// Writes `text` as an AppleScript string literal. Only a backslash and a double quote need an
+/// escape. Rust `{:?}` also writes escapes such as `\u{fe0f}` (in "⚠️"), which AppleScript does
+/// not know, so it rejects the script. A line break becomes a space.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn applescript_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '\n' | '\r' => quoted.push(' '),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +203,16 @@ mod tests {
         assert!(parse_duration("abc").is_err());
         assert!(parse_duration("10x").is_err());
         assert!(parse_duration("1h30").is_err());
+    }
+
+    #[test]
+    fn applescript_string_escapes_only_quote_and_backslash() {
+        assert_eq!(applescript_string("⚠️ Done"), "\"⚠️ Done\"");
+        assert_eq!(
+            applescript_string(r#"say "hi" in C:\tmp"#),
+            r#""say \"hi\" in C:\\tmp""#
+        );
+        assert_eq!(applescript_string("one\ntwo\r"), "\"one two \"");
     }
 
     #[test]

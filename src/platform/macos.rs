@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use crate::bookkeeping::{CodexTuiMatch, HookHostProcess};
-use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+use crate::common::{ActiveProtection, SensorReading, WakeConfig, applescript_string};
 use crate::ipc::IpcRequest;
 use crate::state::{NetSample, SoundKind, parse_ping_rtt_ms};
 
@@ -297,7 +297,11 @@ pub fn suspend_system() -> Result<(), String> {
 }
 
 pub fn notify(summary: &str, body: &str, _critical: bool) {
-    let script = format!("display notification {:?} with title {:?}", body, summary);
+    let script = format!(
+        "display notification {} with title {}",
+        applescript_string(body),
+        applescript_string(summary)
+    );
     let _ = Command::new("osascript").args(["-e", &script]).status();
 }
 
