@@ -2408,7 +2408,10 @@ pub fn play_sound_ex(kind: SoundKind, force_unmute: bool) {
 
     let target_vol = match kind {
         SoundKind::LidClose => 0.22,
-        SoundKind::AgentDone | SoundKind::AllAgentsDone | SoundKind::AgentError => 0.24,
+        SoundKind::AgentDone
+        | SoundKind::AllAgentsDone
+        | SoundKind::AgentError
+        | SoundKind::NeedsInput => 0.24,
         SoundKind::Sleep => 0.28,
         SoundKind::UrgentSleep => 0.36,
     };

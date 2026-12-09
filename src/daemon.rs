@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::NetProbeGuard;
 use crate::bookkeeping::{
     AgentOutcome, Bookkeeper, BookkeeperConfig, build_agent_restore_command,
-    format_stop_notification, notification_id,
+    format_needs_input_notification, format_stop_notification, notification_id,
 };
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
@@ -199,16 +199,20 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     "[agentleman-daemon] start  [{source}] {label} ({id}) -> {} active",
                                     eff.active_count
                                 );
-                                // Clear any stale "finished" notification for this conversation
-                                let nid = notification_id(&id);
-                                thread::spawn(move || {
-                                    platform::dismiss_kukka_notification(&nid);
-                                });
                             }
                             if keep_alive {
                                 eprintln!(
                                     "[agentleman-daemon] keep-alive [{source}] {label} ({id}): background work still runs"
                                 );
+                            } else {
+                                // Clear a stale "finished" or "needs input" notification of this
+                                // conversation, also when the entry exists: the entry stays
+                                // active while the agent waits for input. A keep-alive does not
+                                // clear, because a background subagent can still wait for input.
+                                let nid = notification_id(&id);
+                                thread::spawn(move || {
+                                    platform::dismiss_kukka_notification(&nid);
+                                });
                             }
                             if eff.canceled_idle_countdown {
                                 eprintln!(
@@ -284,18 +288,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     eff.remaining_active,
                                     suspend_secs,
                                 );
-                                let nid = notification_id(&id);
-                                let pane = eff.kukka_pane;
-                                thread::spawn(move || {
-                                    if let Some(pane_id) = pane {
-                                        if platform::notify_kukka_pane(&nid, pane_id, &title, &body)
-                                            .is_ok()
-                                        {
-                                            return;
-                                        }
-                                    }
-                                    platform::notify(&title, &body, false);
-                                });
+                                spawn_notification(
+                                    notification_id(&id),
+                                    eff.kukka_pane,
+                                    title,
+                                    body,
+                                );
                             }
 
                             if eff.started_idle_countdown {
@@ -315,6 +313,28 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &mut session_counter,
                                 &mut last_sensor_check,
                             );
+                        }
+                        IpcRequest::NeedsInput {
+                            id,
+                            label,
+                            source,
+                            message,
+                            kukka_pane,
+                            reply,
+                        } => {
+                            let _ = reply.send(json!({"ok": true}).to_string());
+                            eprintln!("[agentleman-daemon] input  [{source}] {label} ({id})");
+
+                            if !cfg.no_beep {
+                                let force_unmute = platform::read_lid_closed().unwrap_or(false);
+                                thread::spawn(move || {
+                                    platform::play_sound_ex(SoundKind::NeedsInput, force_unmute);
+                                });
+                            }
+
+                            let (title, body) =
+                                format_needs_input_notification(&label, message.as_deref());
+                            spawn_notification(notification_id(&id), kukka_pane, title, body);
                         }
                         IpcRequest::Clear { reply } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
@@ -532,18 +552,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     eff.remaining_active,
                                     suspend_secs,
                                 );
-                                let nid = notification_id(&id);
-                                let pane = eff.kukka_pane;
-                                thread::spawn(move || {
-                                    if let Some(pane_id) = pane {
-                                        if platform::notify_kukka_pane(&nid, pane_id, &title, &body)
-                                            .is_ok()
-                                        {
-                                            return;
-                                        }
-                                    }
-                                    platform::notify(&title, &body, false);
-                                });
+                                spawn_notification(
+                                    notification_id(&id),
+                                    eff.kukka_pane,
+                                    title,
+                                    body,
+                                );
                             }
 
                             if eff.started_idle_countdown {
@@ -777,6 +791,19 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     );
     eprintln!("[agentleman-daemon] stopped cleanly.");
     ExitCode::SUCCESS
+}
+
+/// Shows the notification on the Kukka pane of the agent, so that a newer notification with
+/// the same ID replaces it, or else as a plain desktop notification.
+fn spawn_notification(nid: String, pane: Option<u64>, title: String, body: String) {
+    thread::spawn(move || {
+        if let Some(pane_id) = pane
+            && platform::notify_kukka_pane(&nid, pane_id, &title, &body).is_ok()
+        {
+            return;
+        }
+        platform::notify(&title, &body, false);
+    });
 }
 
 fn handle_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {

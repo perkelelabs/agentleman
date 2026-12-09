@@ -359,6 +359,7 @@ impl From<CliOutcome> for AgentOutcome {
 enum CliHookEvent {
     Start,
     Stop,
+    NeedsInput,
 }
 
 impl From<CliHookEvent> for HookEvent {
@@ -366,6 +367,7 @@ impl From<CliHookEvent> for HookEvent {
         match e {
             CliHookEvent::Start => HookEvent::Start,
             CliHookEvent::Stop => HookEvent::Stop,
+            CliHookEvent::NeedsInput => HookEvent::NeedsInput,
         }
     }
 }
@@ -378,6 +380,7 @@ enum CliSoundKind {
     AgentDone,
     AllDone,
     AgentError,
+    NeedsInput,
 }
 
 impl From<CliSoundKind> for SoundKind {
@@ -389,6 +392,7 @@ impl From<CliSoundKind> for SoundKind {
             CliSoundKind::AgentDone => SoundKind::AgentDone,
             CliSoundKind::AllDone => SoundKind::AllAgentsDone,
             CliSoundKind::AgentError => SoundKind::AgentError,
+            CliSoundKind::NeedsInput => SoundKind::NeedsInput,
         }
     }
 }
@@ -1636,7 +1640,8 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     let resolved_source = match &action {
         HookAction::Start { source, .. }
         | HookAction::KeepAlive { source, .. }
-        | HookAction::Stop { source, .. } => source.clone(),
+        | HookAction::Stop { source, .. }
+        | HookAction::NeedsInput { source, .. } => source.clone(),
     };
 
     let hook_ctx = collect_hook_env_context(&raw);
@@ -1689,7 +1694,8 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     let (action_id, action_source) = match &action {
         HookAction::Start { id, source, .. }
         | HookAction::KeepAlive { id, source, .. }
-        | HookAction::Stop { id, source, .. } => (id.as_str(), source.as_str()),
+        | HookAction::Stop { id, source, .. }
+        | HookAction::NeedsInput { id, source, .. } => (id.as_str(), source.as_str()),
     };
     let can_set_restore = if is_codex_app_server {
         codex_tui
@@ -1757,7 +1763,28 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 Duration::from_millis(250),
             );
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
-                spawn_detached_sound(outcome);
+                spawn_detached_sound(match outcome {
+                    AgentOutcome::Error => "agent-error",
+                    _ => "agent-done",
+                });
+            }
+        }
+        HookAction::NeedsInput {
+            id,
+            label,
+            source,
+            message,
+        } => {
+            let res = ipc::send_needs_input(
+                &id,
+                &label,
+                &source,
+                message.as_deref(),
+                pane,
+                Duration::from_millis(250),
+            );
+            if res.is_err() && !cli.no_beep {
+                spawn_detached_sound("needs-input");
             }
         }
     }
@@ -1768,13 +1795,9 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
 
 /// Spawns `agentleman sound <kind>` completely detached from stdout/stderr/stdin so a
 /// synchronous agent hook never blocks waiting for audio playback to finish.
-fn spawn_detached_sound(outcome: AgentOutcome) {
+fn spawn_detached_sound(sound_arg: &str) {
     let Ok(exe) = env::current_exe() else {
         return;
-    };
-    let sound_arg = match outcome {
-        AgentOutcome::Error => "agent-error",
-        _ => "agent-done",
     };
     let mut cmd = Command::new(exe);
     cmd.args(["sound", sound_arg]);
@@ -2261,6 +2284,26 @@ mod tests {
             }) => assert_eq!(source, "agy"),
             other => panic!("expected Hook Stop, got {other:?}"),
         }
+
+        let c = Cli::try_parse_from(["agentleman", "hook", "needs-input", "--source", "claude"])
+            .unwrap();
+        assert!(matches!(
+            c.subcommand,
+            Some(SubCmd::Hook {
+                event: CliHookEvent::NeedsInput,
+                ..
+            })
+        ));
+
+        // spawn_detached_sound("needs-input") depends on this value name
+        let c = Cli::try_parse_from(["agentleman", "sound", "needs-input"]).unwrap();
+        assert!(matches!(
+            c.subcommand,
+            Some(SubCmd::Sound {
+                kind: CliSoundKind::NeedsInput,
+                ..
+            })
+        ));
 
         let c = Cli::try_parse_from(["agentleman", "start", "job1", "--label", "build"]).unwrap();
         match c.subcommand {

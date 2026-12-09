@@ -254,6 +254,8 @@ pub enum SoundKind {
     AllAgentsDone,
     /// Soft polite descending fourth chime (A5 -> E5) when an agent stops with an error
     AgentError,
+    /// Two soft taps (G5, G5) when an agent waits for input from the user
+    NeedsInput,
 }
 
 /// Generates a clean mono 16-bit signed little-endian PCM buffer for audio feedback.
@@ -263,6 +265,7 @@ pub enum SoundKind {
 /// - `AgentDone`: pleasant rising-fourth bell chime (E5 -> A5) when an agent stops
 /// - `AllAgentsDone`: warm rising major-triad chime (C5 -> E5 -> G5) when all agents finish
 /// - `AgentError`: polite descending-fourth chime (A5 -> E5) when an agent stops with an error
+/// - `NeedsInput`: two soft taps (G5, G5) when an agent waits for input from the user
 pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
     match kind {
         SoundKind::LidClose => {
@@ -322,6 +325,14 @@ pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
                 sample_rate,
                 500,
                 &[(20, 880.00, 220, 0.35), (145, 659.25, 320, 0.38)],
+            )
+        }
+        SoundKind::NeedsInput => {
+            // Two soft taps on one note (G5 = 783.99 Hz), like a knock
+            synthesize_chime(
+                sample_rate,
+                500,
+                &[(20, 783.99, 150, 0.36), (200, 783.99, 280, 0.40)],
             )
         }
     }
@@ -1409,12 +1420,21 @@ mod tests {
             SoundKind::AgentDone,
             SoundKind::AllAgentsDone,
             SoundKind::AgentError,
+            SoundKind::NeedsInput,
         ] {
             let pcm = generate_sound_pcm(44_100, kind);
             assert_eq!(pcm.len() % 2, 0);
             assert!(pcm.len() > 20_000);
             assert!(pcm.iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn needs_input_sound_differs_from_agent_done_sound() {
+        assert_ne!(
+            generate_sound_pcm(44_100, SoundKind::NeedsInput),
+            generate_sound_pcm(44_100, SoundKind::AgentDone)
+        );
     }
 
     #[test]

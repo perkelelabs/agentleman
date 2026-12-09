@@ -51,6 +51,14 @@ pub enum IpcRequest {
         outcome: AgentOutcome,
         reply: SyncSender<String>,
     },
+    NeedsInput {
+        id: String,
+        label: String,
+        source: String,
+        message: Option<String>,
+        kukka_pane: Option<u64>,
+        reply: SyncSender<String>,
+    },
     Clear {
         reply: SyncSender<String>,
     },
@@ -250,6 +258,43 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
             }
             send_reply(write_stream, reply_rx);
         }
+        "needs_input" => {
+            let id = val
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_string();
+            let label = val
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let source = val
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("cli")
+                .to_string();
+            let message = val
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
+
+            if tx
+                .send(IpcRequest::NeedsInput {
+                    id,
+                    label,
+                    source,
+                    message,
+                    kukka_pane,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+            send_reply(write_stream, reply_rx);
+        }
         "clear" => {
             if tx.send(IpcRequest::Clear { reply: reply_tx }).is_err() {
                 return;
@@ -368,6 +413,28 @@ pub fn send_stop(
             "detail": detail,
             "kukka_pane": kukka_pane,
             "outcome": outcome.as_str(),
+        }),
+        timeout,
+    )
+}
+
+pub fn send_needs_input(
+    id: &str,
+    label: &str,
+    source: &str,
+    message: Option<&str>,
+    kukka_pane: Option<u64>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    send_request_to(
+        &socket_path(),
+        &json!({
+            "op": "needs_input",
+            "id": id,
+            "label": label,
+            "source": source,
+            "message": message,
+            "kukka_pane": kukka_pane,
         }),
         timeout,
     )

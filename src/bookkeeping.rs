@@ -409,6 +409,7 @@ impl Bookkeeper {
 pub enum HookEvent {
     Start,
     Stop,
+    NeedsInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +432,12 @@ pub enum HookAction {
         source: String,
         detail: Option<String>,
         outcome: AgentOutcome,
+    },
+    NeedsInput {
+        id: String,
+        label: String,
+        source: String,
+        message: Option<String>,
     },
 }
 
@@ -556,6 +563,14 @@ pub fn format_stop_notification(
     (summary, body)
 }
 
+/// Formats the desktop notification `(summary, body)` when an agent waits for the user.
+pub fn format_needs_input_notification(label: &str, message: Option<&str>) -> (String, String) {
+    (
+        format!("{label} needs input"),
+        message.unwrap_or_default().to_string(),
+    )
+}
+
 /// Parses a hook JSON payload (Antigravity CLI `agy`, Claude Code, or Codex CLI) from stdin
 /// into a normalized `HookAction`. Never fails on empty or malformed JSON.
 pub fn parse_hook_payload(
@@ -674,6 +689,14 @@ pub fn parse_hook_payload(
                 }
             }
         }
+        HookEvent::NeedsInput => HookAction::NeedsInput {
+            id,
+            label,
+            source: inferred_source,
+            message: obj
+                .and_then(|m| m.get("message").and_then(Value::as_str))
+                .and_then(|s| truncate_snippet(s, 90)),
+        },
     }
 }
 
@@ -1505,7 +1528,8 @@ fn is_agentleman_claude_hook_group(entry: &Value) -> bool {
         })
 }
 
-/// Idempotently merges `UserPromptSubmit` and `Stop` hooks into Claude Code `settings.json`.
+/// Idempotently merges `UserPromptSubmit`, `Stop` and `Notification` hooks into Claude Code
+/// `settings.json`.
 pub fn merge_claude_settings_json(
     existing: Option<&str>,
     binary_path: &str,
@@ -1530,8 +1554,18 @@ pub fn merge_claude_settings_json(
 
     let start_cmd = format!("{binary_path} hook start --source claude");
     let stop_cmd = format!("{binary_path} hook stop --source claude");
+    let needs_input_cmd = format!("{binary_path} hook needs-input --source claude");
 
-    for (event_name, cmd) in [("UserPromptSubmit", start_cmd), ("Stop", stop_cmd)] {
+    // `idle_prompt` is left out: Claude Code sends it about 60 s after each finished turn.
+    for (event_name, matcher, cmd) in [
+        ("UserPromptSubmit", None, start_cmd),
+        ("Stop", None, stop_cmd),
+        (
+            "Notification",
+            Some("permission_prompt|elicitation_dialog"),
+            needs_input_cmd,
+        ),
+    ] {
         let arr_val = hooks_obj
             .entry(event_name.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -1539,14 +1573,18 @@ pub fn merge_claude_settings_json(
             .as_array_mut()
             .ok_or_else(|| format!("Claude hooks.{event_name} must be an array"))?;
         arr.retain(|entry| !is_agentleman_claude_hook_group(entry));
-        arr.push(json!({
+        let mut group = json!({
             "hooks": [
                 {
                     "type": "command",
                     "command": cmd
                 }
             ]
-        }));
+        });
+        if let Some(matcher) = matcher {
+            group["matcher"] = json!(matcher);
+        }
+        arr.push(group);
     }
 
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))
@@ -1564,7 +1602,7 @@ pub fn remove_claude_settings_json(existing: &str) -> Result<String, String> {
         .ok_or_else(|| "existing Claude settings.json root must be a JSON object".to_string())?;
 
     if let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) {
-        for event_name in ["UserPromptSubmit", "Stop"] {
+        for event_name in ["UserPromptSubmit", "Stop", "Notification"] {
             if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
                 arr.retain(|entry| !is_agentleman_claude_hook_group(entry));
             }
@@ -2329,6 +2367,73 @@ mod tests {
         assert!(c_after.get("statusLine").is_some());
     }
 
+    #[test]
+    fn claude_install_adds_and_removes_the_needs_input_hook() {
+        let existing = r#"{
+            "hooks": {
+                "Notification": [{"hooks": [{"type": "command", "command": "notify-waiting.sh"}]}]
+            }
+        }"#;
+        let m1 =
+            merge_claude_settings_json(Some(existing), "/home/u/.local/bin/agentleman").unwrap();
+        let m2 = merge_claude_settings_json(Some(&m1), "/home/u/.local/bin/agentleman").unwrap();
+        assert_eq!(m1, m2);
+        let merged: Value = serde_json::from_str(&m2).unwrap();
+        assert_eq!(
+            merged["hooks"]["Notification"],
+            json!([
+                {"hooks": [{"type": "command", "command": "notify-waiting.sh"}]},
+                {
+                    "matcher": "permission_prompt|elicitation_dialog",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "/home/u/.local/bin/agentleman hook needs-input --source claude"
+                    }]
+                }
+            ])
+        );
+        assert!(merged["hooks"]["Stop"][0].get("matcher").is_none());
+
+        let removed: Value =
+            serde_json::from_str(&remove_claude_settings_json(&m2).unwrap()).unwrap();
+        assert_eq!(
+            removed["hooks"]["Notification"],
+            json!([{"hooks": [{"type": "command", "command": "notify-waiting.sh"}]}])
+        );
+
+        let only_agentleman: Value = serde_json::from_str(
+            &remove_claude_settings_json(
+                &merge_claude_settings_json(None, "/home/u/.local/bin/agentleman").unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(only_agentleman.get("hooks").is_none());
+    }
+
+    const CLAUDE_NOTIFICATION: &str =
+        include_str!("../testdata/claude-code-2.1.340/notification-permission-prompt.json");
+
+    #[test]
+    fn notification_payload_gives_needs_input_with_the_message() {
+        assert_eq!(
+            parse_hook_payload(CLAUDE_NOTIFICATION, HookEvent::NeedsInput, Some("claude")),
+            HookAction::NeedsInput {
+                id: "08042131-5d52-41de-88bc-a4eaf5ece362".into(),
+                label: "hooktest".into(),
+                source: "claude".into(),
+                message: Some("Claude needs your permission".into()),
+            }
+        );
+        assert_eq!(
+            format_needs_input_notification("hooktest", Some("Claude needs your permission")),
+            (
+                "hooktest needs input".to_string(),
+                "Claude needs your permission".to_string()
+            )
+        );
+    }
+
     const CLAUDE_USER_PROMPT: &str =
         include_str!("../testdata/claude-code-2.1.340/user-prompt-submit.json");
     const CLAUDE_HAND_BACK_PROMPT: &str =
@@ -2363,6 +2468,7 @@ mod tests {
             HookAction::Start { detail, .. }
             | HookAction::KeepAlive { detail, .. }
             | HookAction::Stop { detail, .. } => detail,
+            HookAction::NeedsInput { .. } => panic!("a needs-input action has no detail"),
         }
     }
 
@@ -2507,6 +2613,7 @@ mod tests {
                 detail,
                 outcome,
             } => Some(bk.on_stop(now, &id, &label, &source, detail, None, outcome, lid_closed)),
+            HookAction::NeedsInput { .. } => panic!("the sequence has no needs-input event"),
         }
     }
 

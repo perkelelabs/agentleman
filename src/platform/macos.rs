@@ -270,6 +270,7 @@ pub fn play_sound_ex(kind: SoundKind, _force_unmute: bool) {
         SoundKind::AgentDone => ("/System/Library/Sounds/Pop.aiff", 1),
         SoundKind::AllAgentsDone => ("/System/Library/Sounds/Hero.aiff", 1),
         SoundKind::AgentError => ("/System/Library/Sounds/Basso.aiff", 1),
+        SoundKind::NeedsInput => ("/System/Library/Sounds/Submarine.aiff", 1),
         SoundKind::Sleep => ("/System/Library/Sounds/Ping.aiff", 2),
         SoundKind::UrgentSleep => ("/System/Library/Sounds/Ping.aiff", 3),
     };
