@@ -41,6 +41,7 @@ pub enum IpcRequest {
     },
     Stop {
         turn: AgentTurn,
+        last_message: Option<String>,
         kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
@@ -188,6 +189,10 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
         }
         "stop" => {
             let turn = parse_turn(&val);
+            let last_message = val
+                .get("last_message")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let outcome = val
                 .get("outcome")
@@ -198,6 +203,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
             if tx
                 .send(IpcRequest::Stop {
                     turn,
+                    last_message,
                     kukka_pane,
                     outcome,
                     reply: reply_tx,
@@ -357,6 +363,7 @@ pub fn send_start(
 
 pub fn send_stop(
     turn: &AgentTurn,
+    last_message: Option<&str>,
     kukka_pane: Option<u64>,
     outcome: AgentOutcome,
     timeout: Duration,
@@ -370,6 +377,7 @@ pub fn send_stop(
             "source": turn.source,
             "detail": turn.detail,
             "prompt_id": turn.prompt_id,
+            "last_message": last_message,
             "kukka_pane": kukka_pane,
             "outcome": outcome.as_str(),
         }),
@@ -686,6 +694,34 @@ fn send_kukka_set_restore_command_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_turn_gives_the_defaults_for_missing_fields() {
+        assert_eq!(parse_turn(&json!({})), AgentTurn::new("default", "", "cli"));
+        assert_eq!(parse_turn(&json!({"detail": " \n "})).detail, None);
+    }
+
+    /// Sends one request line to `handle_client` and returns the request that it gives the daemon.
+    fn deliver_request(request: Value) -> IpcRequest {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || handle_client(server, tx));
+        writeln!(&client, "{request}").unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    }
+
+    #[test]
+    fn stop_request_without_last_message_gives_none() {
+        let request = deliver_request(json!({"op": "stop", "id": "s1", "detail": "Fix the test"}));
+        let IpcRequest::Stop {
+            turn, last_message, ..
+        } = request
+        else {
+            panic!("expected a stop request, got {request:?}");
+        };
+        assert_eq!(turn.detail.as_deref(), Some("Fix the test"));
+        assert_eq!(last_message, None);
+    }
 
     #[test]
     fn kukka_candidate_sockets_prefers_flatpak_when_socket_is_default_native() {

@@ -224,6 +224,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         }
                         IpcRequest::Stop {
                             turn,
+                            last_message,
                             kukka_pane,
                             outcome,
                             reply,
@@ -269,12 +270,9 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     None
                                 };
                                 let (title, body) = format_stop_notification(
-                                    &eff.label,
-                                    &eff.source,
+                                    &eff,
                                     outcome,
-                                    eff.duration,
-                                    eff.detail.as_deref(),
-                                    eff.remaining_active,
+                                    last_message.as_deref(),
                                     suspend_secs,
                                 );
                                 spawn_notification(
@@ -321,8 +319,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 });
                             }
 
-                            let (title, body) =
-                                format_needs_input_notification(&label, message.as_deref());
+                            let (title, body) = format_needs_input_notification(
+                                &label,
+                                &source,
+                                message.as_deref(),
+                            );
                             spawn_notification(notification_id(&id), kukka_pane, title, body);
                         }
                         IpcRequest::Clear { reply } => {
@@ -534,15 +535,8 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 } else {
                                     None
                                 };
-                                let (title, body) = format_stop_notification(
-                                    &eff.label,
-                                    &eff.source,
-                                    outcome,
-                                    eff.duration,
-                                    eff.detail.as_deref(),
-                                    eff.remaining_active,
-                                    suspend_secs,
-                                );
+                                let (title, body) =
+                                    format_stop_notification(&eff, outcome, None, suspend_secs);
                                 spawn_notification(
                                     notification_id(&id),
                                     eff.kukka_pane,

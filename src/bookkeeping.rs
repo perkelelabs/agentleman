@@ -120,7 +120,7 @@ pub struct StartEffects {
     pub canceled_idle_countdown: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StopEffects {
     pub was_tracked: bool,
     pub label: String,
@@ -509,6 +509,8 @@ pub enum HookAction {
     Stop {
         turn: AgentTurn,
         outcome: AgentOutcome,
+        /// The start of the last message of the agent in the turn.
+        last_message: Option<String>,
     },
     NeedsInput {
         id: String,
@@ -590,60 +592,79 @@ pub fn notification_id(agent_id: &str) -> String {
     format!("agentleman-{}", sanitize_field(agent_id))
 }
 
-/// Formats a concise desktop notification `(summary, body)` when an agent stops.
+/// The name of the agent that the user knows, for the notification title.
+fn agent_name(source: &str) -> &str {
+    match source {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "" | "agent" => "Agent",
+        other => other,
+    }
+}
+
+/// `<Agent> <event> in <dir>`. The label is the name of the working directory. With no `cwd`,
+/// the hook uses the source as the label, so the title does not repeat it. A manual
+/// `agentleman start` (source `cli`) names a task, not an agent: `<label> <event>`.
+fn notification_title(label: &str, source: &str, event: &str) -> String {
+    if source == "cli" && !label.is_empty() {
+        return format!("{label} {event}");
+    }
+    let agent = agent_name(source);
+    if label.is_empty() || label == source {
+        format!("{agent} {event}")
+    } else {
+        format!("{agent} {event} in {label}")
+    }
+}
+
+/// Formats the desktop notification `(summary, body)` when an agent stops. The body shows the
+/// start of the last message of the agent, or else the prompt of the user.
 pub fn format_stop_notification(
-    label: &str,
-    source: &str,
+    stop: &StopEffects,
     outcome: AgentOutcome,
-    duration: Option<Duration>,
-    detail: Option<&str>,
-    remaining_active: usize,
+    last_message: Option<&str>,
     idle_suspend_secs: Option<u64>,
 ) -> (String, String) {
-    let dur_suffix = duration
-        .map(|d| format!(" ({})", crate::common::format_duration(d)))
-        .unwrap_or_default();
     let verb = match outcome {
         AgentOutcome::Error => "stopped with error",
         AgentOutcome::Canceled => "canceled",
         AgentOutcome::Done => "finished",
     };
-    let summary = format!("{label} {verb}{dur_suffix}");
-
-    let mut lines = Vec::new();
-    if let Some(d) = detail.and_then(|s| truncate_snippet(s, 90)) {
-        lines.push(d);
+    let mut summary = notification_title(&stop.label, &stop.source, verb);
+    if let Some(duration) = stop.duration {
+        summary.push_str(&format!(" ({})", crate::common::format_duration(duration)));
     }
 
-    let mut meta = Vec::new();
-    if !source.is_empty() {
-        meta.push(format!("[{source}]"));
-    }
-    if let Some(secs) = idle_suspend_secs {
-        meta.push(format!("All agents done, suspending in {secs}s."));
-    } else if remaining_active == 1 {
-        meta.push("1 other agent still running.".to_string());
-    } else if remaining_active > 1 {
-        meta.push(format!("{remaining_active} other agents still running."));
-    }
-
-    if !meta.is_empty() {
-        lines.push(meta.join(" "));
-    }
-
-    let body = if lines.is_empty() {
-        format!("{label} ({}).", outcome.as_str())
+    let text = last_message
+        .and_then(|s| truncate_snippet(s, 90))
+        .or_else(|| stop.detail.as_deref().and_then(|s| truncate_snippet(s, 90)));
+    let state = if let Some(secs) = idle_suspend_secs {
+        Some(format!("All agents done, suspending in {secs}s."))
     } else {
-        lines.join("\n")
+        match stop.remaining_active {
+            0 => None,
+            1 => Some("1 other agent still running.".to_string()),
+            n => Some(format!("{n} other agents still running.")),
+        }
     };
+    let body = [text, state]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
 
     (summary, body)
 }
 
 /// Formats the desktop notification `(summary, body)` when an agent waits for the user.
-pub fn format_needs_input_notification(label: &str, message: Option<&str>) -> (String, String) {
+pub fn format_needs_input_notification(
+    label: &str,
+    source: &str,
+    message: Option<&str>,
+) -> (String, String) {
     (
-        format!("{label} needs input"),
+        notification_title(label, source, "needs input"),
         message.unwrap_or_default().to_string(),
     )
 }
@@ -759,7 +780,14 @@ pub fn parse_hook_payload(
             {
                 HookAction::KeepAlive(turn)
             } else {
-                HookAction::Stop { turn, outcome }
+                let last_message = obj
+                    .and_then(|m| m.get("last_assistant_message").and_then(Value::as_str))
+                    .and_then(|s| truncate_snippet(s, 90));
+                HookAction::Stop {
+                    turn,
+                    outcome,
+                    last_message,
+                }
             }
         }
         HookEvent::NeedsInput => HookAction::NeedsInput {
@@ -2305,6 +2333,7 @@ mod tests {
                     prompt_id: None,
                 },
                 outcome: AgentOutcome::Done,
+                last_message: None,
             }
         );
 
@@ -2324,37 +2353,110 @@ mod tests {
                     prompt_id: None,
                 },
                 outcome: AgentOutcome::Done,
+                last_message: None,
             }
         );
     }
 
+    fn stop_effects(label: &str, source: &str, detail: Option<&str>) -> StopEffects {
+        StopEffects {
+            label: label.into(),
+            source: source.into(),
+            detail: detail.map(str::to_string),
+            ..StopEffects::default()
+        }
+    }
+
     #[test]
-    fn format_stop_notification_includes_label_duration_snippet_and_state() {
-        let (title, body) = format_stop_notification(
-            "lapmode",
-            "agy",
+    fn stop_notification_title_names_the_agent_and_the_directory() {
+        let finished = StopEffects {
+            duration: Some(Duration::from_secs(27)),
+            ..stop_effects("kukka", "claude", None)
+        };
+        let (title, _) = format_stop_notification(&finished, AgentOutcome::Done, None, None);
+        assert_eq!(title, "Claude finished in kukka (00:27)");
+
+        let failed = stop_effects("agentleman", "codex", None);
+        let (title, _) = format_stop_notification(&failed, AgentOutcome::Error, None, None);
+        assert_eq!(title, "Codex stopped with error in agentleman");
+
+        let canceled = stop_effects("lapmode", "agy", None);
+        let (title, _) = format_stop_notification(&canceled, AgentOutcome::Canceled, None, None);
+        assert_eq!(title, "Antigravity canceled in lapmode");
+
+        // A manual `agentleman stop` (source cli) names a task, not an agent. A hook with no cwd
+        // uses the source as the label: then the title does not repeat it.
+        for (label, source, expected) in [
+            ("build", "cli", "build finished"),
+            ("claude", "claude", "Claude finished"),
+            ("", "claude", "Claude finished"),
+            ("build", "", "Agent finished in build"),
+            ("build", "agent", "Agent finished in build"),
+        ] {
+            let stop = stop_effects(label, source, None);
+            let (title, _) = format_stop_notification(&stop, AgentOutcome::Done, None, None);
+            assert_eq!(title, expected, "label {label:?}, source {source:?}");
+        }
+    }
+
+    #[test]
+    fn stop_notification_body_shows_the_last_message_of_the_agent() {
+        let stop = stop_effects("kukka", "claude", Some("Fix the failing test"));
+        let (_, body) = format_stop_notification(
+            &stop,
             AgentOutcome::Done,
-            Some(Duration::from_secs(74)),
-            Some("lisää ilmoitus kun agentti valmistuu"),
-            1,
+            Some("The test passes now."),
             None,
         );
-        assert_eq!(title, "lapmode finished (01:14)");
-        assert!(body.contains("lisää ilmoitus kun agentti valmistuu"));
-        assert!(body.contains("[agy] 1 other agent still running."));
+        assert_eq!(body, "The test passes now.");
+    }
 
-        let (title2, body2) = format_stop_notification(
-            "agentleman",
-            "agy",
+    #[test]
+    fn stop_notification_body_falls_back_to_the_prompt() {
+        let stop = stop_effects("kukka", "claude", Some("Fix the failing test"));
+        for last_message in [None, Some(""), Some(" \n ")] {
+            let (_, body) = format_stop_notification(&stop, AgentOutcome::Done, last_message, None);
+            assert_eq!(
+                body, "Fix the failing test",
+                "last message {last_message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_notification_body_has_no_source_tag() {
+        let stop = StopEffects {
+            remaining_active: 1,
+            ..stop_effects(
+                "lapmode",
+                "agy",
+                Some("lisää ilmoitus kun agentti valmistuu"),
+            )
+        };
+        let (_, body) = format_stop_notification(&stop, AgentOutcome::Done, None, None);
+        assert_eq!(
+            body,
+            "lisää ilmoitus kun agentti valmistuu\n1 other agent still running."
+        );
+
+        let (_, body) = format_stop_notification(
+            &stop_effects("agentleman", "agy", None),
             AgentOutcome::Error,
             None,
-            None,
-            0,
             Some(30),
         );
-        assert_eq!(title2, "agentleman stopped with error");
-        assert!(body2.contains("All agents done, suspending in 30s."));
+        assert_eq!(body, "All agents done, suspending in 30s.");
+    }
 
+    #[test]
+    fn stop_notification_body_is_empty_without_message_and_prompt() {
+        let stop = stop_effects("kukka", "claude", None);
+        let (_, body) = format_stop_notification(&stop, AgentOutcome::Done, None, None);
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn truncate_snippet_counts_characters_not_bytes() {
         assert_eq!(
             truncate_snippet("ääkkösiä ja tosi pitkä teksti", 12).as_deref(),
             Some("ääkkösiä...")
@@ -2467,9 +2569,13 @@ mod tests {
             }
         );
         assert_eq!(
-            format_needs_input_notification("hooktest", Some("Claude needs your permission")),
+            format_needs_input_notification(
+                "hooktest",
+                "claude",
+                Some("Claude needs your permission")
+            ),
             (
-                "hooktest needs input".to_string(),
+                "Claude needs input in hooktest".to_string(),
                 "Claude needs your permission".to_string()
             )
         );
@@ -2586,6 +2692,7 @@ mod tests {
                     prompt_id: Some("bcc452fa-978c-41a6-ad65-053dec897afa".into()),
                 },
                 outcome: AgentOutcome::Done,
+                last_message: None,
             }
         );
 
@@ -2607,6 +2714,41 @@ mod tests {
                 "payload: {raw}"
             );
         }
+    }
+
+    fn parsed_last_message(raw: &str) -> Option<String> {
+        match parse_hook_payload(raw, HookEvent::Stop, None) {
+            HookAction::Stop { last_message, .. } => last_message,
+            other => panic!("expected a stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_payload_gives_the_start_of_the_last_assistant_message() {
+        let with_message = |message: Value| {
+            let mut raw: Value = serde_json::from_str(CLAUDE_STOP_NO_BACKGROUND_TASKS).unwrap();
+            raw["last_assistant_message"] = message;
+            raw.to_string()
+        };
+
+        assert_eq!(
+            parsed_last_message(&with_message(json!("Done.\n\nThe test passes now."))).as_deref(),
+            Some("Done. The test passes now.")
+        );
+
+        let long = "The change is ready. ".repeat(10);
+        let cut = parsed_last_message(&with_message(json!(long))).unwrap();
+        assert_eq!(cut.chars().count(), 90);
+        assert!(cut.ends_with("..."));
+
+        for empty in [json!(""), json!(" \n "), Value::Null] {
+            assert_eq!(
+                parsed_last_message(&with_message(empty.clone())),
+                None,
+                "{empty}"
+            );
+        }
+        assert_eq!(parsed_last_message(CLAUDE_STOP_NO_BACKGROUND_TASKS), None);
     }
 
     #[test]
@@ -2643,7 +2785,7 @@ mod tests {
                 bk.on_start(now, turn, None, None, keep_alive, lid_closed);
                 None
             }
-            HookAction::Stop { turn, outcome } => {
+            HookAction::Stop { turn, outcome, .. } => {
                 Some(bk.on_stop(now, turn, None, outcome, lid_closed))
             }
             HookAction::NeedsInput { .. } => panic!("the sequence has no needs-input event"),
@@ -3255,6 +3397,7 @@ mod tests {
                     prompt_id: None,
                 },
                 outcome: AgentOutcome::Done,
+                last_message: Some("done".into()),
             }
         );
 
@@ -3275,6 +3418,7 @@ mod tests {
                     prompt_id: None,
                 },
                 outcome: AgentOutcome::Canceled,
+                last_message: None,
             }
         );
         assert_eq!(hook_stdout_response(HookEvent::Start, "codex"), "{}");

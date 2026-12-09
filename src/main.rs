@@ -1554,6 +1554,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             let pane = detect_kukka_pane();
             match ipc::send_stop(
                 &AgentTurn::new(id, lbl, source),
+                None,
                 pane,
                 out,
                 Duration::from_millis(500),
@@ -1734,8 +1735,18 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 Duration::from_millis(250),
             );
         }
-        HookAction::Stop { turn, outcome } => {
-            let res = ipc::send_stop(&turn, pane, outcome, Duration::from_millis(250));
+        HookAction::Stop {
+            turn,
+            outcome,
+            last_message,
+        } => {
+            let res = ipc::send_stop(
+                &turn,
+                last_message.as_deref(),
+                pane,
+                outcome,
+                Duration::from_millis(250),
+            );
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
                 spawn_detached_sound(match outcome {
                     AgentOutcome::Error => "agent-error",
