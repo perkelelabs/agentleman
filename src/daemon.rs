@@ -170,6 +170,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             label,
                             source,
                             detail,
+                            prompt_id,
                             kukka_pane,
                             pid,
                             keep_alive,
@@ -182,8 +183,10 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 label.clone(),
                                 source.clone(),
                                 detail,
+                                prompt_id,
                                 kukka_pane,
                                 pid,
+                                keep_alive,
                                 lid_closed,
                             );
                             let _ = reply.send(
@@ -235,13 +238,15 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             label,
                             source,
                             detail,
+                            prompt_id,
                             kukka_pane,
                             outcome,
                             reply,
                         } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_stop(
-                                now, &id, &label, &source, detail, kukka_pane, outcome, lid_closed,
+                                now, &id, &label, &source, detail, prompt_id, kukka_pane, outcome,
+                                lid_closed,
                             );
                             let _ = reply.send(
                                 json!({
@@ -473,8 +478,10 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 label.clone(),
                                 source.clone(),
                                 None,
+                                None,
                                 pane,
                                 None,
+                                false,
                                 lid_closed,
                             );
                             if eff.is_new {
@@ -514,7 +521,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             }
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_stop(
-                                now, &id, &label, &source, None, None, outcome, lid_closed,
+                                now, &id, &label, &source, None, None, None, outcome, lid_closed,
                             );
                             let dur_txt = eff
                                 .duration

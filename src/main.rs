@@ -1526,6 +1526,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
                 lbl,
                 source,
                 None,
+                None,
                 pane,
                 *pid,
                 false,
@@ -1555,7 +1556,16 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let out = AgentOutcome::from(*outcome);
             let pane = detect_kukka_pane();
-            match ipc::send_stop(id, lbl, source, None, pane, out, Duration::from_millis(500)) {
+            match ipc::send_stop(
+                id,
+                lbl,
+                source,
+                None,
+                None,
+                pane,
+                out,
+                Duration::from_millis(500),
+            ) {
                 Ok(resp) => {
                     if !cli.quiet {
                         let active = resp.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1728,18 +1738,21 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
             label,
             source,
             detail,
+            prompt_id,
         }
         | HookAction::KeepAlive {
             id,
             label,
             source,
             detail,
+            prompt_id,
         } => {
             let _ = ipc::send_start(
                 &id,
                 &label,
                 &source,
                 detail.as_deref(),
+                prompt_id.as_deref(),
                 pane,
                 host_pid,
                 keep_alive,
@@ -1751,6 +1764,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
             label,
             source,
             detail,
+            prompt_id,
             outcome,
         } => {
             let res = ipc::send_stop(
@@ -1758,6 +1772,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 &label,
                 &source,
                 detail.as_deref(),
+                prompt_id.as_deref(),
                 pane,
                 outcome,
                 Duration::from_millis(250),

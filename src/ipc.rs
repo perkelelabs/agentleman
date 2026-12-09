@@ -37,6 +37,7 @@ pub enum IpcRequest {
         label: String,
         source: String,
         detail: Option<String>,
+        prompt_id: Option<String>,
         kukka_pane: Option<u64>,
         pid: Option<u32>,
         keep_alive: bool,
@@ -47,6 +48,7 @@ pub enum IpcRequest {
         label: String,
         source: String,
         detail: Option<String>,
+        prompt_id: Option<String>,
         kukka_pane: Option<u64>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
@@ -190,6 +192,10 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty());
+            let prompt_id = val
+                .get("prompt_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
             let keep_alive = val
@@ -203,6 +209,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     label,
                     source,
                     detail,
+                    prompt_id,
                     kukka_pane,
                     pid,
                     keep_alive,
@@ -235,6 +242,10 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty());
+            let prompt_id = val
+                .get("prompt_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
             let outcome = val
                 .get("outcome")
@@ -248,6 +259,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     label,
                     source,
                     detail,
+                    prompt_id,
                     kukka_pane,
                     outcome,
                     reply: reply_tx,
@@ -373,6 +385,7 @@ pub fn send_start(
     label: &str,
     source: &str,
     detail: Option<&str>,
+    prompt_id: Option<&str>,
     kukka_pane: Option<u64>,
     pid: Option<u32>,
     keep_alive: bool,
@@ -386,6 +399,7 @@ pub fn send_start(
             "label": label,
             "source": source,
             "detail": detail,
+            "prompt_id": prompt_id,
             "kukka_pane": kukka_pane,
             "pid": pid,
             "keep_alive": keep_alive,
@@ -399,6 +413,7 @@ pub fn send_stop(
     label: &str,
     source: &str,
     detail: Option<&str>,
+    prompt_id: Option<&str>,
     kukka_pane: Option<u64>,
     outcome: AgentOutcome,
     timeout: Duration,
@@ -411,6 +426,7 @@ pub fn send_stop(
             "label": label,
             "source": source,
             "detail": detail,
+            "prompt_id": prompt_id,
             "kukka_pane": kukka_pane,
             "outcome": outcome.as_str(),
         }),

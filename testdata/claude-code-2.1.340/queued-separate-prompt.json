@@ -1,0 +1,8 @@
+{
+  "session_id": "0372dca6-bf86-4585-b53a-d40b1ec43fd6",
+  "cwd": "/home/user/tmp/hooktest",
+  "prompt_id": "78c3f88b-7f7b-4285-9c05-2bfb6d8b6d17",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "Write a 600-word story about a lighthouse. No tools."
+}
