@@ -242,97 +242,86 @@ pub fn parse_unmuted_sink_inputs(output: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundKind {
-    /// Warm rising fifth chime (C5 -> G5) confirming closed-lid mode engaged
+    /// Short low rising fifth tone (F3 -> C4) confirming closed-lid mode engaged
     LidClose,
-    /// Gentle descending fifth chime (G5 -> C5) before scheduled/command-end suspend
+    /// Short low descending fifth tone (C4 -> F3) before scheduled/command-end suspend
     Sleep,
-    /// Three sharper alert beeps before thermal/battery safety suspend
+    /// Three short low alert pulses (D4 -> D4 -> A3) before thermal/battery safety suspend
     UrgentSleep,
-    /// Pleasant bright rising fourth chime (E5 -> A5) when an agent stops
+    /// Subtle short low single-note tone (A3) when an agent stops
     AgentDone,
-    /// Warm resolved rising major triad (C5 -> E5 -> G5) when the last active agent finishes
+    /// Subtle short low rising third (A3 -> C#4) when the last active agent finishes
     AllAgentsDone,
-    /// Soft polite descending fourth chime (A5 -> E5) when an agent stops with an error
+    /// Subtle short low descending third (A3 -> F3) when an agent stops with an error
     AgentError,
-    /// Two soft taps (G5, G5) when an agent waits for input from the user
+    /// Two short low taps (B3, B3) when an agent waits for input from the user
     NeedsInput,
 }
 
 /// Generates a clean mono 16-bit signed little-endian PCM buffer for audio feedback.
-/// - `LidClose`: warm overlapping rising-fifth bell chime (C5 -> G5)
-/// - `Sleep`: gentle descending-fifth bell chime (G5 -> C5)
-/// - `UrgentSleep`: three crisp warning beeps for thermal/battery safety trips
-/// - `AgentDone`: pleasant rising-fourth bell chime (E5 -> A5) when an agent stops
-/// - `AllAgentsDone`: warm rising major-triad chime (C5 -> E5 -> G5) when all agents finish
-/// - `AgentError`: polite descending-fourth chime (A5 -> E5) when an agent stops with an error
-/// - `NeedsInput`: two soft taps (G5, G5) when an agent waits for input from the user
+/// - `LidClose`: short low rising-fifth tone (F3 -> C4)
+/// - `Sleep`: short low descending-fifth tone (C4 -> F3)
+/// - `UrgentSleep`: three short low warning pulses (D4 -> D4 -> A3) for safety trips
+/// - `AgentDone`: subtle short low single-note tone (A3) when an agent stops
+/// - `AllAgentsDone`: subtle short low rising third (A3 -> C#4) when all agents finish
+/// - `AgentError`: subtle short low descending third (A3 -> F3) when an agent stops with an error
+/// - `NeedsInput`: two short low taps (B3, B3) when an agent waits for input from the user
 pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
     match kind {
         SoundKind::LidClose => {
-            // Warm rising fifth (C5 = 523.25 Hz -> G5 = 783.99 Hz), softly overlapping
+            // Warm low rising fifth (F3 = 174.61 Hz -> C4 = 261.63 Hz)
             synthesize_chime(
                 sample_rate,
-                480,
-                &[(30, 523.25, 240, 0.38), (135, 783.99, 310, 0.42)],
+                230,
+                &[(10, 174.61, 100, 0.28), (75, 261.63, 135, 0.30)],
             )
         }
         SoundKind::Sleep => {
-            // Gentle descending fifth (G5 -> C5)
+            // Warm low descending fifth (C4 = 261.63 Hz -> F3 = 174.61 Hz)
             synthesize_chime(
                 sample_rate,
-                560,
-                &[(30, 783.99, 250, 0.38), (165, 523.25, 350, 0.40)],
+                260,
+                &[(10, 261.63, 105, 0.28), (85, 174.61, 155, 0.30)],
             )
         }
         SoundKind::UrgentSleep => {
-            // Three distinct alert tones
-            synthesize_beeps(
+            // Three tight low-mid warning pulses (D4 = 293.66 Hz -> D4 -> A3 = 220.00 Hz)
+            synthesize_chime(
                 sample_rate,
+                360,
                 &[
-                    (0.0, 40),
-                    (980.0, 120),
-                    (0.0, 80),
-                    (980.0, 120),
-                    (0.0, 80),
-                    (660.0, 200),
-                    (0.0, 40),
+                    (10, 293.66, 85, 0.36),
+                    (110, 293.66, 85, 0.36),
+                    (210, 220.00, 130, 0.38),
                 ],
             )
         }
         SoundKind::AgentDone => {
-            // Crisp, warm rising fourth (E5 = 659.25 Hz -> A5 = 880.00 Hz)
-            synthesize_chime(
-                sample_rate,
-                480,
-                &[(20, 659.25, 230, 0.36), (120, 880.00, 320, 0.42)],
-            )
+            // Subtle, very short, low single note (A3 = 220.00 Hz)
+            synthesize_chime(sample_rate, 130, &[(10, 220.00, 105, 0.32)])
         }
         SoundKind::AllAgentsDone => {
-            // Warm resolved major triad (C5 -> E5 -> G5), softly blooming and ringing out
+            // Subtle low rising third (A3 = 220.00 Hz -> C#4 = 277.18 Hz)
             synthesize_chime(
                 sample_rate,
-                680,
-                &[
-                    (20, 523.25, 280, 0.34),
-                    (125, 659.25, 300, 0.36),
-                    (230, 783.99, 420, 0.44),
-                ],
+                220,
+                &[(10, 220.00, 90, 0.28), (75, 277.18, 125, 0.30)],
             )
         }
         SoundKind::AgentError => {
-            // Gentle, polite descending fourth (A5 = 880.00 Hz -> E5 = 659.25 Hz)
+            // Subtle low descending third (A3 = 220.00 Hz -> F3 = 174.61 Hz)
             synthesize_chime(
                 sample_rate,
-                500,
-                &[(20, 880.00, 220, 0.35), (145, 659.25, 320, 0.38)],
+                230,
+                &[(10, 220.00, 90, 0.28), (80, 174.61, 130, 0.30)],
             )
         }
         SoundKind::NeedsInput => {
-            // Two soft taps on one note (G5 = 783.99 Hz), like a knock
+            // Two soft short low taps on one note (B3 = 246.94 Hz), like a knock
             synthesize_chime(
                 sample_rate,
-                500,
-                &[(20, 783.99, 150, 0.36), (200, 783.99, 280, 0.40)],
+                240,
+                &[(10, 246.94, 85, 0.28), (115, 246.94, 110, 0.30)],
             )
         }
     }
@@ -369,9 +358,9 @@ fn synthesize_chime(sample_rate: u32, total_ms: u32, notes: &[(u32, f64, u32, f6
             let w = 2.0 * PI * freq * t;
             let h2_decay = (-t / (tau * 0.6)).exp();
             let h3_decay = (-t / (tau * 0.35)).exp();
-            let tone = 0.76 * w.sin()
-                + 0.19 * (2.0 * w).sin() * h2_decay
-                + 0.05 * (3.0 * w).sin() * h3_decay;
+            let tone = 0.84 * w.sin()
+                + 0.14 * (2.0 * w).sin() * h2_decay
+                + 0.02 * (3.0 * w).sin() * h3_decay;
 
             mix[idx] += tone * gain * env;
         }
@@ -384,43 +373,6 @@ fn synthesize_chime(sample_rate: u32, total_ms: u32, notes: &[(u32, f64, u32, f6
             .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&clamped.to_le_bytes());
     }
-    out
-}
-
-fn synthesize_beeps(sample_rate: u32, pattern: &[(f64, u32)]) -> Vec<u8> {
-    let total_ms: u32 = pattern.iter().map(|(_, ms)| *ms).sum();
-    let total_samples = ((sample_rate as u64 * total_ms as u64) / 1000) as usize;
-    let mut out = Vec::with_capacity(total_samples * 2);
-
-    let amplitude = 0.45 * (i16::MAX as f64);
-    let fade_samples = ((sample_rate as u64 * 10) / 1000).max(1) as usize;
-
-    for &(freq, ms) in pattern {
-        let count = ((sample_rate as u64 * ms as u64) / 1000) as usize;
-        for i in 0..count {
-            let sample = if freq <= 0.0 {
-                0i16
-            } else {
-                let env_in = if i < fade_samples {
-                    i as f64 / fade_samples as f64
-                } else {
-                    1.0
-                };
-                let rem = count.saturating_sub(1 + i);
-                let env_out = if rem < fade_samples {
-                    rem as f64 / fade_samples as f64
-                } else {
-                    1.0
-                };
-                let env = env_in.min(env_out);
-                let t = i as f64 / sample_rate as f64;
-                let s = (2.0 * PI * freq * t).sin() * amplitude * env;
-                s.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
-            };
-            out.extend_from_slice(&sample.to_le_bytes());
-        }
-    }
-
     out
 }
 
@@ -1424,9 +1376,14 @@ mod tests {
         ] {
             let pcm = generate_sound_pcm(44_100, kind);
             assert_eq!(pcm.len() % 2, 0);
-            assert!(pcm.len() > 20_000);
+            assert!(pcm.len() > 8_000);
+            assert!(pcm.len() < 40_000);
             assert!(pcm.iter().any(|&b| b != 0));
         }
+        assert!(
+            generate_sound_pcm(44_100, SoundKind::AgentDone).len()
+                < generate_sound_pcm(44_100, SoundKind::LidClose).len()
+        );
     }
 
     #[test]
