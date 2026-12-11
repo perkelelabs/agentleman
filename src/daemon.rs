@@ -64,6 +64,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     let started = Instant::now();
     let mut bookkeeper = Bookkeeper::new(cfg.bookkeeping);
     let mut guard: Option<WakeGuard> = None;
+    let mut deferred_mute: Option<platform::ClosedMuteHold> = None;
     let mut guard_state = GuardState::new(cfg.guard, platform::read_lid_closed());
     let mut net_probe: Option<NetProbeGuard> = None;
     let mut active_session: Option<ClosedSessionTracker> = None;
@@ -73,10 +74,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     let mut last_tick = Instant::now();
 
     let disarm = |guard: &mut Option<WakeGuard>,
+                  deferred_mute: &mut Option<platform::ClosedMuteHold>,
                   net_probe: &mut Option<NetProbeGuard>,
                   active_session: &mut Option<ClosedSessionTracker>,
                   started: Instant,
-                  ping_host: &str| {
+                  ping_host: &str,
+                  keep_mute_if_closed: bool| {
         if let Some(sess) = active_session.take() {
             let net_snap = net_probe.take().map(NetProbeGuard::finish);
             let end_reading = platform::read_sensors();
@@ -85,14 +88,24 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         } else {
             drop(net_probe.take());
         }
-        if let Some(g) = guard.take() {
+        if let Some(mut g) = guard.take() {
+            if keep_mute_if_closed && platform::read_lid_closed() == Some(true) {
+                if let Some(hold) = g.take_closed_mute() {
+                    *deferred_mute = Some(hold);
+                }
+            } else {
+                deferred_mute.take();
+            }
             g.release();
+        } else if !keep_mute_if_closed {
+            deferred_mute.take();
         }
     };
 
     let sync_guard = |bookkeeper: &Bookkeeper,
                       manual_holders: usize,
                       guard: &mut Option<WakeGuard>,
+                      deferred_mute: &mut Option<platform::ClosedMuteHold>,
                       guard_state: &mut GuardState,
                       net_probe: &mut Option<NetProbeGuard>,
                       active_session: &mut Option<ClosedSessionTracker>,
@@ -109,6 +122,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 Ok((mut g, prot)) => {
                     *guard_state = GuardState::new(cfg.guard, lid_closed);
                     if guard_state.is_closed_lid_engaged() {
+                        g.adopt_closed_mute(deferred_mute.take());
                         let closed_prot = g.engage_closed_lid();
                         if cfg.ping_interval > 0 && net_probe.is_none() {
                             *net_probe = Some(NetProbeGuard::start(
@@ -122,6 +136,8 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             ClosedSessionTracker::new(*session_counter, started.elapsed(), &snap);
                         sess.warnings.extend(closed_prot.warnings);
                         *active_session = Some(sess);
+                    } else {
+                        deferred_mute.take();
                     }
                     *last_sensor_check = Instant::now() - Duration::from_secs(10);
                     eprintln!(
@@ -136,7 +152,15 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 }
             }
         } else if !want && guard.is_some() {
-            disarm(guard, net_probe, active_session, started, &cfg.ping_host);
+            disarm(
+                guard,
+                deferred_mute,
+                net_probe,
+                active_session,
+                started,
+                &cfg.ping_host,
+                false,
+            );
             eprintln!("[agentleman-daemon] disarmed");
         }
     };
@@ -148,6 +172,8 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
             } else {
                 Duration::from_millis(250)
             }
+        } else if deferred_mute.is_some() {
+            Duration::from_millis(250)
         } else if bookkeeper.is_safety_tripped() {
             Duration::from_secs(1)
         } else {
@@ -215,6 +241,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -294,6 +321,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -335,6 +363,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -392,6 +421,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         }
                         IpcRequest::ManualHoldAcquired { pid, reply } => {
                             manual_holders += 1;
+                            deferred_mute.take();
                             let _ = reply.send(json!({"ok": true}).to_string());
                             eprintln!(
                                 "[agentleman-daemon] manual hold acquired (pid={pid:?}, holders={manual_holders})"
@@ -400,6 +430,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -416,6 +447,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -484,6 +516,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -556,6 +589,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &bookkeeper,
                                 manual_holders,
                                 &mut guard,
+                                &mut deferred_mute,
                                 &mut guard_state,
                                 &mut net_probe,
                                 &mut active_session,
@@ -580,12 +614,19 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 &bookkeeper,
                 manual_holders,
                 &mut guard,
+                &mut deferred_mute,
                 &mut guard_state,
                 &mut net_probe,
                 &mut active_session,
                 &mut session_counter,
                 &mut last_sensor_check,
             );
+        }
+
+        // Restore deferred closed-lid mute once the lid opens (after idle/safety suspend)
+        if deferred_mute.is_some() && platform::read_lid_closed() == Some(false) {
+            deferred_mute.take();
+            eprintln!("[agentleman-daemon] lid opened; audio mute restored");
         }
 
         // Lid transition & sensor guards while armed
@@ -597,14 +638,8 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         "[agentleman-daemon] lid closed ({} active agent(s))",
                         bookkeeper.active_count()
                     );
-                    let pause_media = !cfg.no_pause_media;
-                    let play_chime = !cfg.no_beep;
-                    if pause_media || play_chime {
-                        thread::spawn(move || {
-                            platform::on_lid_close_audio(pause_media, play_chime);
-                        });
-                    }
-                    let closed_prot = g.engage_closed_lid();
+                    let closed_prot =
+                        g.engage_closed_lid_on_transition(!cfg.no_pause_media, !cfg.no_beep);
                     if cfg.ping_interval > 0 && net_probe.is_none() {
                         net_probe = Some(NetProbeGuard::start(
                             cfg.ping_host.clone(),
@@ -649,6 +684,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             &bookkeeper,
                             manual_holders,
                             &mut guard,
+                            &mut deferred_mute,
                             &mut guard_state,
                             &mut net_probe,
                             &mut active_session,
@@ -684,10 +720,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     bookkeeper.on_safety_trip();
                     disarm(
                         &mut guard,
+                        &mut deferred_mute,
                         &mut net_probe,
                         &mut active_session,
                         started,
                         &cfg.ping_host,
+                        true,
                     );
                     handle_safety_trip(&cfg, &reason);
                     continue;
@@ -733,10 +771,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 );
                 disarm(
                     &mut guard,
+                    &mut deferred_mute,
                     &mut net_probe,
                     &mut active_session,
                     started,
                     &cfg.ping_host,
+                    true,
                 );
                 if !cfg.no_suspend && platform::read_lid_closed().unwrap_or(false) {
                     platform::notify(
@@ -753,6 +793,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     &bookkeeper,
                     manual_holders,
                     &mut guard,
+                    &mut deferred_mute,
                     &mut guard_state,
                     &mut net_probe,
                     &mut active_session,
@@ -769,11 +810,14 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     }
     disarm(
         &mut guard,
+        &mut deferred_mute,
         &mut net_probe,
         &mut active_session,
         started,
         &cfg.ping_host,
+        false,
     );
+    deferred_mute.take();
     eprintln!("[agentleman-daemon] stopped cleanly.");
     ExitCode::SUCCESS
 }

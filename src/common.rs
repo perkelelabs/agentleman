@@ -76,6 +76,7 @@ pub struct WakeConfig {
     pub bluetooth_off_if_idle: bool,
     pub kbd_backlight_off: bool,
     pub wifi_off_if_idle: bool,
+    pub mute_on_lid: bool,
 }
 
 #[derive(Debug)]

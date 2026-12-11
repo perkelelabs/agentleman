@@ -565,6 +565,10 @@ struct Cli {
     #[arg(long)]
     no_pause_media: bool,
 
+    /// Do not mute audio while the lid is closed (agentleman chimes still play)
+    #[arg(long)]
+    no_mute: bool,
+
     /// ThinkPad lid logo dot LED mode while closed (ignored if hardware is absent)
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
@@ -607,6 +611,7 @@ impl Cli {
             bluetooth_off_if_idle: !self.no_bluetooth_off,
             kbd_backlight_off: !self.no_kbd_off,
             wifi_off_if_idle: !self.no_wifi_off,
+            mute_on_lid: !self.no_mute,
         }
     }
 
@@ -776,6 +781,9 @@ fn main() -> ExitCode {
         if !cli.no_wifi_off {
             on_close.push("wifi-off (idle)".to_string());
         }
+        if !cli.no_mute {
+            on_close.push("mute".to_string());
+        }
         let led_mode = LidLedMode::from(cli.lid_led);
         if led_mode != LidLedMode::Off {
             on_close.push(format!("lid-led {}", led_mode.as_str()));
@@ -859,14 +867,8 @@ fn main() -> ExitCode {
         //    closed -> open: restore power profile + lid LED, wake lock-screen unlock prompt
         match state.on_lid_reading(platform::read_lid_closed()) {
             LidAction::EnteredClosed { lock_screen } => {
-                let pause_media = !cli.no_pause_media;
-                let play_chime = !cli.no_beep;
-                if pause_media || play_chime {
-                    thread::spawn(move || {
-                        platform::on_lid_close_audio(pause_media, play_chime);
-                    });
-                }
-                let closed_prot = guard.engage_closed_lid();
+                let closed_prot =
+                    guard.engage_closed_lid_on_transition(!cli.no_pause_media, !cli.no_beep);
                 if cli.ping_interval > 0 && net_probe.is_none() {
                     net_probe = Some(NetProbeGuard::start(
                         cli.ping_host.clone(),
@@ -1034,11 +1036,16 @@ fn main() -> ExitCode {
         drop(net_probe.take());
     }
 
-    // Always release inhibitors and restore power profile BEFORE suspending
-    guard.release();
-
     let lid_closed_now = platform::read_lid_closed().unwrap_or(false);
     let should_suspend = state.should_suspend_on_exit(&stop_reason, lid_closed_now);
+    let held_mute = if should_suspend {
+        guard.take_closed_mute()
+    } else {
+        None
+    };
+
+    // Always release inhibitors and restore power profile BEFORE suspending
+    guard.release();
 
     match &stop_reason {
         StopReason::Interrupted => {
@@ -1065,6 +1072,7 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::Sleep);
                 }
+                drop(held_mute);
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -1086,6 +1094,7 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::Sleep);
                 }
+                drop(held_mute);
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("[agentleman] suspend failed: {e}");
                 }
@@ -1102,6 +1111,7 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::UrgentSleep);
                 }
+                drop(held_mute);
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -1118,6 +1128,7 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::UrgentSleep);
                 }
+                drop(held_mute);
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -1240,10 +1251,11 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
     println!("agentleman --test armed");
     println!("  Inhibits: {protection}");
     println!(
-        "  On close: power-saver {}, lid-led {}, lock {}",
+        "  On close: power-saver {}, lid-led {}, lock {}, mute {}",
         if cli.no_power_saver { "off" } else { "on" },
         LidLedMode::from(cli.lid_led).as_str(),
-        if cli.no_lock_on_lid { "no" } else { "yes" }
+        if cli.no_lock_on_lid { "no" } else { "yes" },
+        if cli.no_mute { "off" } else { "on" }
     );
     for w in &protection.warnings {
         println!("  Warning : {w}");
@@ -1278,14 +1290,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if platform::read_lid_closed() == Some(true) {
-                let pause_media = !cli.no_pause_media;
-                let play_chime = !cli.no_beep;
-                if pause_media || play_chime {
-                    thread::spawn(move || {
-                        platform::on_lid_close_audio(pause_media, play_chime);
-                    });
-                }
-                let _ = guard.engage_closed_lid();
+                let _ = guard.engage_closed_lid_on_transition(!cli.no_pause_media, !cli.no_beep);
                 if !cli.no_lock_on_lid {
                     locked_ok = Some(platform::lock_screen());
                 }
@@ -1372,6 +1377,12 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         .and_then(|p| p.finish().1.format_summary(&cli.ping_host));
     let end_reading = platform::read_sensors();
 
+    let held_mute = if safety_abort.is_some() && !cli.no_suspend {
+        guard.take_closed_mute()
+    } else {
+        None
+    };
+
     guard.release();
 
     if let Some(reason) = safety_abort {
@@ -1393,6 +1404,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
             if !cli.no_beep {
                 platform::play_sound(SoundKind::UrgentSleep);
             }
+            drop(held_mute);
             let _ = platform::suspend_system();
         }
         return ExitCode::from(reason.exit_code());
@@ -2298,5 +2310,11 @@ mod tests {
             }
             other => panic!("expected Start, got {other:?}"),
         }
+
+        let c = Cli::try_parse_from(["agentleman"]).unwrap();
+        assert!(c.wake_config().mute_on_lid);
+
+        let c = Cli::try_parse_from(["agentleman", "--no-mute"]).unwrap();
+        assert!(!c.wake_config().mute_on_lid);
     }
 }

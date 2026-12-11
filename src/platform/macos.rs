@@ -2,12 +2,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 
 use crate::bookkeeping::{CodexTuiMatch, HookHostProcess};
 use crate::common::{ActiveProtection, SensorReading, WakeConfig, applescript_string};
 use crate::ipc::IpcRequest;
 use crate::state::{NetSample, SoundKind, parse_ping_rtt_ms};
+
+pub struct ClosedMuteHold;
+
+impl ClosedMuteHold {
+    #[allow(dead_code)]
+    pub fn release(self) {}
+}
 
 pub struct WakeGuard {
     caffeinate: Option<Child>,
@@ -48,7 +55,29 @@ impl WakeGuard {
         ))
     }
 
+    pub fn adopt_closed_mute(&mut self, _hold: Option<ClosedMuteHold>) {}
+
+    pub fn take_closed_mute(&mut self) -> Option<ClosedMuteHold> {
+        None
+    }
+
     pub fn engage_closed_lid(&mut self) -> ActiveProtection {
+        ActiveProtection {
+            summary: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn engage_closed_lid_on_transition(
+        &mut self,
+        _pause_media: bool,
+        play_chime: bool,
+    ) -> ActiveProtection {
+        if play_chime {
+            thread::spawn(|| {
+                play_sound(SoundKind::LidClose);
+            });
+        }
         ActiveProtection {
             summary: Vec::new(),
             warnings: Vec::new(),
@@ -223,12 +252,6 @@ pub fn lock_screen() -> Result<(), String> {
 
 pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
-}
-
-pub fn on_lid_close_audio(_pause_media: bool, play_chime: bool) {
-    if play_chime {
-        play_sound(SoundKind::LidClose);
-    }
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {

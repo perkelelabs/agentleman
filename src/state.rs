@@ -240,6 +240,55 @@ pub fn parse_unmuted_sink_inputs(output: &str) -> Vec<String> {
     result
 }
 
+/// Snapshot of which sinks were unmuted before closed-lid muting took effect,
+/// so reopening the lid restores the exact pre-close mute state without unmuting
+/// sinks the user had already muted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedMuteSnapshot {
+    Sinks(Vec<String>),
+    DefaultSink { was_unmuted: bool },
+}
+
+/// Parses `pactl list sinks` output and returns the names of currently unmuted sinks.
+pub fn parse_unmuted_sinks(output: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current_name: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Sink #") {
+            current_name = None;
+        } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+            if current_name.is_none() {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    current_name = Some(name.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Mute:") {
+            if rest.trim().eq_ignore_ascii_case("no") {
+                if let Some(name) = current_name.take() {
+                    result.push(name);
+                }
+            } else {
+                current_name = None;
+            }
+        }
+    }
+
+    result
+}
+
+/// Pure decision helper: determines whether the default sink should end up muted
+/// after lid-close transition audio finishes (or is aborted by lid reopen).
+pub fn plan_lid_close_audio_mute(orig_muted: bool, mute_on_lid: bool, still_closed: bool) -> bool {
+    if mute_on_lid && still_closed {
+        true
+    } else {
+        orig_muted
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundKind {
     /// Short low rising fifth tone (F3 -> C4) confirming closed-lid mode engaged
@@ -1420,6 +1469,49 @@ Sink Input #809
         assert!(ramp[0] < 0.8 && ramp[0] > 0.5);
         assert_eq!(*ramp.last().unwrap(), 0.0);
         assert!(ramp.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn parse_unmuted_sinks_and_lid_close_mute_plan() {
+        let pactl_sinks = "\
+Sink #84
+\tState: SUSPENDED
+\tName: alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink
+\tDescription: Speaker
+\tMute: yes
+\tProperties:
+\t\tName: ignored-inside-properties
+Sink #85
+\tState: RUNNING
+\tName: alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Headphones__sink
+\tMute: no
+\tProperties:
+\t\tdevice.description = \"Headphones\"
+Sink #86
+\tState: SUSPENDED
+\tName: bluez_output.AA_BB_CC_DD_EE_FF.1
+\tMute: NO
+Sink #87
+\tState: SUSPENDED
+\tMute: no
+";
+        assert_eq!(
+            parse_unmuted_sinks(pactl_sinks),
+            vec![
+                "alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Headphones__sink",
+                "bluez_output.AA_BB_CC_DD_EE_FF.1",
+            ]
+        );
+        assert!(parse_unmuted_sinks("").is_empty());
+
+        assert!(plan_lid_close_audio_mute(false, true, true));
+        assert!(plan_lid_close_audio_mute(true, true, true));
+        assert!(!plan_lid_close_audio_mute(false, true, false));
+        assert!(plan_lid_close_audio_mute(true, true, false));
+        assert!(!plan_lid_close_audio_mute(false, false, true));
+        assert!(plan_lid_close_audio_mute(true, false, true));
+        assert!(!plan_lid_close_audio_mute(false, false, false));
+        assert!(plan_lid_close_audio_mute(true, false, false));
     }
 
     #[test]

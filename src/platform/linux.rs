@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -26,12 +26,12 @@ use crate::bookkeeping::{
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::ipc::IpcRequest;
 use crate::state::{
-    DEFAULT_EC_PATH, NetSample, PwmStep, SideLedColor, SoundKind, compute_breathe_step,
-    compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm, next_blink_state,
-    next_heartbeat_state, normalize_acpi_ec_path, parse_ip_route_dev, parse_ping_rtt_ms,
-    parse_proc_net_route_default, parse_unmuted_sink_inputs, parse_wpctl_volume,
-    resolve_side_led_color, select_side_led_color, should_disable_bluetooth,
-    should_disable_idle_wifi,
+    ClosedMuteSnapshot, DEFAULT_EC_PATH, NetSample, PwmStep, SideLedColor, SoundKind,
+    compute_breathe_step, compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm,
+    next_blink_state, next_heartbeat_state, normalize_acpi_ec_path, parse_ip_route_dev,
+    parse_ping_rtt_ms, parse_proc_net_route_default, parse_unmuted_sink_inputs,
+    parse_unmuted_sinks, parse_wpctl_volume, plan_lid_close_audio_mute, resolve_side_led_color,
+    select_side_led_color, should_disable_bluetooth, should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
@@ -232,6 +232,7 @@ pub struct WakeGuard {
     disabled_bt_adapters: Vec<String>,
     saved_kbd_backlight: Option<i32>,
     disabled_wifi: bool,
+    closed_mute_hold: Option<ClosedMuteHold>,
     closed_lid_engaged: bool,
     released: bool,
 }
@@ -298,6 +299,7 @@ impl WakeGuard {
             disabled_bt_adapters: Vec::new(),
             saved_kbd_backlight: None,
             disabled_wifi: false,
+            closed_mute_hold: None,
             closed_lid_engaged: false,
             released: false,
         };
@@ -305,15 +307,83 @@ impl WakeGuard {
         Ok((guard, ActiveProtection { summary, warnings }))
     }
 
+    /// Adopts a previously deferred closed-lid mute hold (e.g. transferred across
+    /// daemon disarm/re-arm cycles while the lid stayed closed).
+    pub fn adopt_closed_mute(&mut self, hold: Option<ClosedMuteHold>) {
+        if let Some(h) = hold {
+            if self.closed_mute_hold.is_none() {
+                self.closed_mute_hold = Some(h);
+            } else {
+                h.release();
+            }
+        }
+    }
+
+    /// Transfers ownership of the active closed-lid mute hold out of this guard
+    /// so the caller can keep audio muted until the lid reopens (e.g. across suspend).
+    pub fn take_closed_mute(&mut self) -> Option<ClosedMuteHold> {
+        self.closed_mute_hold.take()
+    }
+
     /// Engages closed-lid protections (power-saver, idle Bluetooth off, keyboard backlight off,
-    /// idle Wi-Fi off when on WWAN/Ethernet, and ThinkPad lid LED pulse). Idempotent.
+    /// idle Wi-Fi off when on WWAN/Ethernet, closed-lid audio mute, and ThinkPad lid LED pulse).
+    /// Idempotent.
     pub fn engage_closed_lid(&mut self) -> ActiveProtection {
+        self.engage_closed_lid_ex(None)
+    }
+
+    /// Engages closed-lid protections on an open -> closed lid transition, coordinating
+    /// media fade-out / pause and the lid-close chime with closed-lid audio muting on a
+    /// background thread so screen locking and power-saver are not delayed.
+    pub fn engage_closed_lid_on_transition(
+        &mut self,
+        pause_media: bool,
+        play_chime: bool,
+    ) -> ActiveProtection {
+        self.engage_closed_lid_ex(Some((pause_media, play_chime)))
+    }
+
+    fn engage_closed_lid_ex(&mut self, transition_audio: Option<(bool, bool)>) -> ActiveProtection {
         let mut summary = Vec::new();
         let mut warnings = Vec::new();
         if self.released || self.closed_lid_engaged {
             return ActiveProtection { summary, warnings };
         }
         self.closed_lid_engaged = true;
+
+        match transition_audio {
+            Some((pause_media, play_chime)) if pause_media || play_chime => {
+                let mute_target = if self.cfg.mute_on_lid {
+                    if let Some(ref hold) = self.closed_mute_hold {
+                        Some((hold.id, Arc::clone(&hold.active)))
+                    } else {
+                        let id = NEXT_MUTE_ID.fetch_add(1, Ordering::Relaxed);
+                        let active = Arc::new(AtomicBool::new(true));
+                        self.closed_mute_hold = Some(ClosedMuteHold {
+                            id,
+                            active: Arc::clone(&active),
+                        });
+                        Some((id, active))
+                    }
+                } else {
+                    None
+                };
+                if self.cfg.mute_on_lid {
+                    summary.push("audio muted".to_string());
+                }
+                thread::spawn(move || {
+                    run_lid_close_audio(pause_media, play_chime, mute_target);
+                });
+            }
+            _ => {
+                if self.cfg.mute_on_lid {
+                    if self.closed_mute_hold.is_none() {
+                        self.closed_mute_hold = Some(acquire_closed_mute_now());
+                    }
+                    summary.push("audio muted".to_string());
+                }
+            }
+        }
 
         if let Some(ref conn) = self.system_conn {
             if self.cfg.power_saver {
@@ -402,13 +472,17 @@ impl WakeGuard {
         self.side_led_color.store(desired as u8, Ordering::Relaxed);
     }
 
-    /// Disengages closed-lid protections (restores power profile, Bluetooth, keyboard backlight,
-    /// Wi-Fi, lid LED, and side LED). Idempotent if not currently engaged.
+    /// Disengages closed-lid protections (restores audio mute state, power profile, Bluetooth,
+    /// keyboard backlight, Wi-Fi, lid LED, and side LED). Idempotent if not currently engaged.
     pub fn disengage_closed_lid(&mut self) {
         if !self.closed_lid_engaged {
             return;
         }
         self.closed_lid_engaged = false;
+
+        if let Some(hold) = self.closed_mute_hold.take() {
+            hold.release();
+        }
 
         if let Some(mut led) = self.lid_led_guard.take() {
             led.stop();
@@ -1611,6 +1685,7 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
 
 fn get_default_sink_volume() -> Option<(f32, bool)> {
     let out = Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
         .output()
         .ok()?;
@@ -1623,18 +1698,77 @@ fn get_default_sink_volume() -> Option<(f32, bool)> {
 fn set_default_sink_volume(vol: f32) {
     let arg = format!("{vol:.2}");
     let _ = Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &arg])
         .status();
 }
 
 fn set_default_sink_mute(muted: bool) {
     let _ = Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args([
             "set-mute",
             "@DEFAULT_AUDIO_SINK@",
             if muted { "1" } else { "0" },
         ])
         .status();
+}
+
+fn list_unmuted_sinks() -> Option<Vec<String>> {
+    let out = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sinks"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_unmuted_sinks(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn set_sink_mute(sink_name: &str, muted: bool) -> bool {
+    Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["set-sink-mute", sink_name, if muted { "1" } else { "0" }])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn mute_all_unmuted_sinks(
+    unmuted_sinks: Option<Vec<String>>,
+    orig_default_muted: Option<bool>,
+) -> ClosedMuteSnapshot {
+    if let Some(sinks) = unmuted_sinks {
+        let mut actually_muted = Vec::new();
+        for name in sinks {
+            if set_sink_mute(&name, true) {
+                actually_muted.push(name);
+            }
+        }
+        set_default_sink_mute(true);
+        ClosedMuteSnapshot::Sinks(actually_muted)
+    } else {
+        set_default_sink_mute(true);
+        ClosedMuteSnapshot::DefaultSink {
+            was_unmuted: orig_default_muted == Some(false),
+        }
+    }
+}
+
+fn restore_closed_mute_snapshot(snapshot: ClosedMuteSnapshot) {
+    match snapshot {
+        ClosedMuteSnapshot::Sinks(sinks) => {
+            for name in sinks {
+                let _ = set_sink_mute(&name, false);
+            }
+        }
+        ClosedMuteSnapshot::DefaultSink { was_unmuted } => {
+            if was_unmuted {
+                set_default_sink_mute(false);
+            }
+        }
+    }
 }
 
 /// Finds all MPRIS media players on the session bus whose PlaybackStatus is "Playing".
@@ -1693,6 +1827,40 @@ fn pause_mpris_players(players: &[String]) {
     }
 }
 
+fn mute_unmuted_sink_inputs(muted_inputs: &mut Vec<String>) {
+    if let Ok(list) = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sink-inputs"])
+        .output()
+        && list.status.success()
+    {
+        let ids = parse_unmuted_sink_inputs(&String::from_utf8_lossy(&list.stdout));
+        for id in ids {
+            if muted_inputs.contains(&id) {
+                continue;
+            }
+            if Command::new("pactl")
+                .env("LC_ALL", "C")
+                .args(["set-sink-input-mute", &id, "1"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                muted_inputs.push(id);
+            }
+        }
+    }
+}
+
+fn unmute_sink_inputs(muted_inputs: &[String]) {
+    for id in muted_inputs {
+        let _ = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["set-sink-input-mute", id, "0"])
+            .status();
+    }
+}
+
 struct SinkRestoreGuard {
     orig_vol: f32,
     orig_muted: bool,
@@ -1701,24 +1869,7 @@ struct SinkRestoreGuard {
 
 impl SinkRestoreGuard {
     fn mute_other_inputs(&mut self) {
-        if let Ok(list) = Command::new("pactl").args(["list", "sink-inputs"]).output() {
-            if list.status.success() {
-                let ids = parse_unmuted_sink_inputs(&String::from_utf8_lossy(&list.stdout));
-                for id in ids {
-                    if self.muted_inputs.contains(&id) {
-                        continue;
-                    }
-                    if Command::new("pactl")
-                        .args(["set-sink-input-mute", &id, "1"])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                    {
-                        self.muted_inputs.push(id);
-                    }
-                }
-            }
-        }
+        mute_unmuted_sink_inputs(&mut self.muted_inputs);
     }
 }
 
@@ -1727,11 +1878,7 @@ impl Drop for SinkRestoreGuard {
         // Restore sink mute and volume FIRST so other streams cannot leak
         set_default_sink_mute(self.orig_muted);
         set_default_sink_volume(self.orig_vol);
-        for id in &self.muted_inputs {
-            let _ = Command::new("pactl")
-                .args(["set-sink-input-mute", id, "0"])
-                .status();
-        }
+        unmute_sink_inputs(&self.muted_inputs);
     }
 }
 
@@ -1784,9 +1931,64 @@ fn play_pcm_raw(pcm: &[u8], stream_volume: &str) {
     }
 }
 
-fn audio_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+struct AudioLockState {
+    active_mute: Option<(u64, ClosedMuteSnapshot)>,
+}
+
+static NEXT_MUTE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn audio_lock() -> &'static Mutex<AudioLockState> {
+    static LOCK: OnceLock<Mutex<AudioLockState>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(AudioLockState { active_mute: None }))
+}
+
+/// Owns a closed-lid audio mute hold; releasing or dropping it restores the
+/// exact pre-close mute state of every sink once any in-flight chime completes.
+pub struct ClosedMuteHold {
+    id: u64,
+    active: Arc<AtomicBool>,
+}
+
+impl ClosedMuteHold {
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if !self.active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .active_mute
+            .as_ref()
+            .is_some_and(|(held_id, _)| *held_id == self.id)
+            && let Some((_, snapshot)) = state.active_mute.take()
+        {
+            restore_closed_mute_snapshot(snapshot);
+        }
+    }
+}
+
+impl Drop for ClosedMuteHold {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn acquire_closed_mute_now() -> ClosedMuteHold {
+    let id = NEXT_MUTE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut state = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if state.active_mute.is_none() {
+        let unmuted_sinks = list_unmuted_sinks();
+        let orig_default_muted = get_default_sink_volume().map(|(_, m)| m);
+        let snapshot = mute_all_unmuted_sinks(unmuted_sinks, orig_default_muted);
+        state.active_mute = Some((id, snapshot));
+    }
+    ClosedMuteHold {
+        id,
+        active: Arc::new(AtomicBool::new(true)),
+    }
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -2331,9 +2533,30 @@ pub fn start_codex_rollout_watcher(
 ///    does NOT auto-resume when the lid reopens).
 /// 2. If `play_chime` is true: plays a quiet `LidClose` chime even if the sink was muted
 ///    or at 0%, while keeping all other audio streams muted so nothing leaks or spikes.
-/// 3. Restores the exact original sink volume/mute state (with media left paused).
-pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
-    let _audio_guard = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+/// 3. If `mute_target` is `Some((id, active))` and the lid is still closed, mutes all
+///    previously unmuted sinks (recording `id` + snapshot under `audio_lock`) before
+///    restoring volume so no calls or app notifications leak while the lid is closed.
+fn run_lid_close_audio(
+    pause_media: bool,
+    play_chime: bool,
+    mute_target: Option<(u64, Arc<AtomicBool>)>,
+) {
+    let mut state = audio_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let is_still_closed = || {
+        mute_target
+            .as_ref()
+            .is_none_or(|(_, a)| a.load(Ordering::SeqCst))
+    };
+    if !is_still_closed() {
+        return;
+    }
+
+    let unmuted_sinks = if mute_target.is_some() && state.active_mute.is_none() {
+        list_unmuted_sinks()
+    } else {
+        None
+    };
+
     let playing = if pause_media {
         list_playing_mpris_players()
     } else {
@@ -2341,30 +2564,32 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
     };
 
     let orig_sink = get_default_sink_volume();
-    let mut guard = orig_sink.map(|(orig_vol, orig_muted)| SinkRestoreGuard {
-        orig_vol,
-        orig_muted,
-        muted_inputs: Vec::new(),
-    });
 
     if !playing.is_empty() {
         // Smooth fade-out if audio is currently audible
-        if let Some(ref g) = guard {
-            if !g.orig_muted && g.orig_vol > 0.01 {
-                for step_vol in compute_fade_volumes(g.orig_vol, 15) {
-                    set_default_sink_volume(step_vol);
-                    thread::sleep(Duration::from_millis(30));
+        if let Some((orig_vol, orig_muted)) = orig_sink
+            && !orig_muted
+            && orig_vol > 0.01
+        {
+            for step_vol in compute_fade_volumes(orig_vol, 15) {
+                if !is_still_closed() {
+                    break;
                 }
+                set_default_sink_volume(step_vol);
+                thread::sleep(Duration::from_millis(30));
             }
         }
-        pause_mpris_players(&playing);
+        if is_still_closed() {
+            pause_mpris_players(&playing);
+        }
     }
 
-    if play_chime {
+    let mut muted_inputs = Vec::new();
+    if play_chime && is_still_closed() {
         let target_vol = 0.22_f32;
-        if let Some(ref mut g) = guard {
+        if orig_sink.is_some() {
             // Always isolate other streams before adjusting sink volume/mute so nothing spikes
-            g.mute_other_inputs();
+            mute_unmuted_sink_inputs(&mut muted_inputs);
             set_default_sink_volume(target_vol);
             set_default_sink_mute(false);
             thread::sleep(Duration::from_millis(45));
@@ -2373,13 +2598,40 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
         let pcm = generate_sound_pcm(44_100, SoundKind::LidClose);
         play_pcm_raw(&pcm, "0.75");
 
-        if guard.is_some() {
-            // Let PipeWire drain the chime tail before restoring mute/volume
+        if orig_sink.is_some() {
+            // Let PipeWire drain the chime tail before muting/restoring volume
             thread::sleep(Duration::from_millis(60));
         }
     }
 
-    drop(guard);
+    let still_closed = is_still_closed();
+    let orig_muted = orig_sink.map(|(_, m)| m).unwrap_or(false);
+    let should_be_muted =
+        plan_lid_close_audio_mute(orig_muted, mute_target.is_some(), still_closed);
+
+    if let Some((id, _)) = mute_target
+        && still_closed
+    {
+        // Mute sinks FIRST, then restore volume, then unmute sink-inputs so nothing leaks
+        if state.active_mute.is_none() {
+            let snap = mute_all_unmuted_sinks(unmuted_sinks, orig_sink.map(|(_, m)| m));
+            state.active_mute = Some((id, snap));
+        } else {
+            set_default_sink_mute(true);
+        }
+        if let Some((orig_vol, _)) = orig_sink {
+            set_default_sink_volume(orig_vol);
+        }
+    } else {
+        if orig_sink.is_some() {
+            set_default_sink_mute(should_be_muted);
+        }
+        if let Some((orig_vol, _)) = orig_sink {
+            set_default_sink_volume(orig_vol);
+        }
+    }
+
+    unmute_sink_inputs(&muted_inputs);
 }
 
 pub fn play_sound(kind: SoundKind) {
