@@ -662,13 +662,13 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 }
                 LidAction::EnteredOpen { wake_prompt } => {
                     eprintln!("[agentleman-daemon] lid opened");
-                    g.disengage_closed_lid();
-                    let net_snap = net_probe.take().map(NetProbeGuard::finish);
                     if wake_prompt {
                         thread::spawn(|| {
                             let _ = platform::wake_unlock_prompt();
                         });
                     }
+                    g.disengage_closed_lid();
+                    let net_snap = net_probe.take().map(NetProbeGuard::finish);
                     let end_reading = platform::read_sensors();
                     if let Some(sess) = active_session.take() {
                         let summary = sess.finish(now, &end_reading);

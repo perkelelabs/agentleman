@@ -891,13 +891,13 @@ fn main() -> ExitCode {
                 active_session = Some(sess);
             }
             LidAction::EnteredOpen { wake_prompt } => {
-                guard.disengage_closed_lid();
-                let net_snap = net_probe.take().map(NetProbeGuard::finish);
                 if wake_prompt {
                     thread::spawn(|| {
                         let _ = platform::wake_unlock_prompt();
                     });
                 }
+                guard.disengage_closed_lid();
+                let net_snap = net_probe.take().map(NetProbeGuard::finish);
 
                 let end_reading = platform::read_sensors();
                 let session_summary = active_session

@@ -1656,20 +1656,20 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
 
     // Wait briefly for libinput/Mutter to register the virtual device and the panel to wake up
     let wait_start = Instant::now();
-    thread::sleep(Duration::from_millis(200));
+    thread::sleep(Duration::from_millis(80));
     while wait_start.elapsed() < Duration::from_millis(900) {
         if read_internal_display().0 == Some(true) {
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(50));
             break;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(25));
     }
 
     // Tap 1: wake lightbox / lift clock curtain; Tap 2: lift curtain if tap 1 only woke lightbox.
     // GNOME ignores KEY_LEFTCTRL when the unlock prompt is already open.
     if is_screen_locked() {
         tap_ctrl(&mut file);
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(150));
         if is_screen_locked() {
             tap_ctrl(&mut file);
         }
