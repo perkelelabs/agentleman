@@ -17,6 +17,7 @@ use crate::ipc::{IpcRequest, IpcServer, socket_path};
 use crate::platform::{self, WakeGuard};
 use crate::state::{
     ClosedSessionTracker, GuardConfig, GuardState, LidAction, SoundKind, StopReason,
+    SuspendClockSnapshot, SuspendDecision, SuspendGateInput, evaluate_suspend_gate,
 };
 
 #[derive(Debug, Clone)]
@@ -717,7 +718,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
 
                 let eval = guard_state.on_sensor_sample(now, &reading);
                 if let Some(reason) = eval.stop {
+                    let clock_before = platform::suspend_clock_snapshot();
+                    let lid_was_closed = platform::read_lid_closed().unwrap_or(false);
+                    let is_safety_trip =
+                        matches!(reason, StopReason::Overheat(_) | StopReason::LowBattery(_));
                     bookkeeper.on_safety_trip();
+                    notify_safety_trip(&cfg, &reason);
                     disarm(
                         &mut guard,
                         &mut deferred_mute,
@@ -727,7 +733,9 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         &cfg.ping_host,
                         true,
                     );
-                    handle_safety_trip(&cfg, &reason);
+                    if is_safety_trip {
+                        maybe_suspend_after_disarm(&cfg, clock_before, lid_was_closed, true);
+                    }
                     continue;
                 }
 
@@ -769,6 +777,15 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 eprintln!(
                     "[agentleman-daemon] idle grace elapsed with lid closed; releasing guards and suspending"
                 );
+                let clock_before = platform::suspend_clock_snapshot();
+                let lid_was_closed = platform::read_lid_closed().unwrap_or(false);
+                if !cfg.no_suspend && lid_was_closed {
+                    platform::notify(
+                        "agentleman: suspending",
+                        "All agents finished and idle grace elapsed.",
+                        false,
+                    );
+                }
                 disarm(
                     &mut guard,
                     &mut deferred_mute,
@@ -778,16 +795,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     &cfg.ping_host,
                     true,
                 );
-                if !cfg.no_suspend && platform::read_lid_closed().unwrap_or(false) {
-                    platform::notify(
-                        "agentleman: suspending",
-                        "All agents finished and idle grace elapsed.",
-                        false,
-                    );
-                    if let Err(e) = platform::suspend_system() {
-                        eprintln!("[agentleman-daemon] suspend failed: {e}");
-                    }
-                }
+                maybe_suspend_after_disarm(&cfg, clock_before, lid_was_closed, false);
             } else if tick.should_release_guard_now {
                 sync_guard(
                     &bookkeeper,
@@ -835,7 +843,7 @@ fn spawn_notification(nid: String, pane: Option<u64>, title: String, body: Strin
     });
 }
 
-fn handle_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {
+fn notify_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {
     match reason {
         StopReason::Overheat(temp) => {
             let body = format!(
@@ -855,12 +863,45 @@ fn handle_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {
         }
         _ => return,
     }
-    if !cfg.no_suspend {
-        if !cfg.no_beep {
-            platform::play_sound_ex(SoundKind::UrgentSleep, true);
+    if !cfg.no_suspend && !cfg.no_beep {
+        platform::play_sound_ex(SoundKind::UrgentSleep, true);
+    }
+}
+
+fn maybe_suspend_after_disarm(
+    cfg: &DaemonConfig,
+    clock_before: Option<SuspendClockSnapshot>,
+    lid_was_closed: bool,
+    is_safety_trip: bool,
+) {
+    let sleep_elapsed_since_start = clock_before
+        .zip(platform::suspend_clock_snapshot())
+        .map_or(Duration::ZERO, |(before, now)| {
+            now.sleep_elapsed_since(before)
+        });
+    let decision = evaluate_suspend_gate(SuspendGateInput {
+        suspend_allowed: !cfg.no_suspend,
+        is_safety_trip,
+        lid_was_closed,
+        lid_closed_now: platform::read_lid_closed(),
+        preparing_for_sleep: platform::is_preparing_for_sleep().unwrap_or(false),
+        sleep_elapsed_since_start,
+    });
+    match decision {
+        SuspendDecision::Suspend => {
+            if let Err(e) = platform::suspend_system() {
+                if e.contains("OperationInProgress") {
+                    eprintln!("[agentleman-daemon] suspend already in progress");
+                } else {
+                    eprintln!("[agentleman-daemon] suspend failed: {e}");
+                }
+            }
         }
-        if let Err(e) = platform::suspend_system() {
-            eprintln!("[agentleman-daemon] suspend failed: {e}");
+        SuspendDecision::SkipDisabled => {}
+        other => {
+            if let Some(reason) = other.skip_reason() {
+                eprintln!("[agentleman-daemon] skipping suspend ({reason})");
+            }
         }
     }
 }

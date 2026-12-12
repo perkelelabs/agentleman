@@ -896,6 +896,83 @@ impl GuardState {
     }
 }
 
+/// Paired monotonic and boot-time clock readings used to detect time spent suspended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendClockSnapshot {
+    pub monotonic: Duration,
+    pub boottime: Duration,
+}
+
+impl SuspendClockSnapshot {
+    /// Returns how much time was spent suspended between `earlier` and `self`.
+    pub fn sleep_elapsed_since(self, earlier: Self) -> Duration {
+        let total_delta = self.boottime.saturating_sub(earlier.boottime);
+        let awake_delta = self.monotonic.saturating_sub(earlier.monotonic);
+        total_delta.saturating_sub(awake_delta)
+    }
+}
+
+/// Minimum sleep duration treated as evidence that the system already suspended.
+pub const SUSPEND_ELAPSED_THRESHOLD: Duration = Duration::from_secs(2);
+
+/// Inputs for deciding whether to issue a suspend call after releasing inhibitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendGateInput {
+    pub suspend_allowed: bool,
+    pub is_safety_trip: bool,
+    pub lid_was_closed: bool,
+    pub lid_closed_now: Option<bool>,
+    pub preparing_for_sleep: bool,
+    pub sleep_elapsed_since_start: Duration,
+}
+
+/// Decision returned by `evaluate_suspend_gate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendDecision {
+    Suspend,
+    SkipDisabled,
+    SkipAlreadySuspending,
+    SkipAlreadySlept,
+    SkipLidOpened,
+}
+
+impl SuspendDecision {
+    pub fn skip_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Suspend => None,
+            Self::SkipDisabled => Some("suspend disabled"),
+            Self::SkipAlreadySuspending => Some("suspend already in progress"),
+            Self::SkipAlreadySlept => Some("system already slept"),
+            Self::SkipLidOpened => Some("lid opened"),
+        }
+    }
+}
+
+/// Evaluates whether a post-disarm suspend request should be issued.
+///
+/// Prevents double-suspend when releasing the lid/sleep inhibitor allows logind
+/// to suspend the machine immediately, and the process resumes only after the
+/// user reopens the lid.
+pub fn evaluate_suspend_gate(input: SuspendGateInput) -> SuspendDecision {
+    if !input.suspend_allowed {
+        return SuspendDecision::SkipDisabled;
+    }
+    if input.preparing_for_sleep {
+        return SuspendDecision::SkipAlreadySuspending;
+    }
+    if input.sleep_elapsed_since_start >= SUSPEND_ELAPSED_THRESHOLD {
+        return SuspendDecision::SkipAlreadySlept;
+    }
+    if input.is_safety_trip {
+        if input.lid_was_closed && input.lid_closed_now == Some(false) {
+            return SuspendDecision::SkipLidOpened;
+        }
+    } else if input.lid_closed_now != Some(true) {
+        return SuspendDecision::SkipLidOpened;
+    }
+    SuspendDecision::Suspend
+}
+
 /// Pure, hardware-free telemetry tracker for `agentleman --test`.
 #[derive(Debug, Clone)]
 pub struct LidTestTracker {
@@ -1260,6 +1337,114 @@ mod tests {
         no_suspend.suspend_on_exit = false;
         let state_no_suspend = GuardState::new(no_suspend, Some(true));
         assert!(!state_no_suspend.should_suspend_on_exit(&StopReason::Overheat(90.0), true));
+    }
+
+    #[test]
+    fn suspend_clock_snapshot_measures_sleep_time() {
+        let earlier = SuspendClockSnapshot {
+            monotonic: Duration::from_secs(1_000),
+            boottime: Duration::from_secs(1_000),
+        };
+        let awake_later = SuspendClockSnapshot {
+            monotonic: Duration::from_secs(1_003),
+            boottime: Duration::from_secs(1_003),
+        };
+        assert_eq!(awake_later.sleep_elapsed_since(earlier), Duration::ZERO);
+
+        let after_sleep = SuspendClockSnapshot {
+            monotonic: Duration::from_secs(1_002),
+            boottime: Duration::from_secs(7_662),
+        };
+        assert_eq!(
+            after_sleep.sleep_elapsed_since(earlier),
+            Duration::from_secs(6_660)
+        );
+
+        let reversed = SuspendClockSnapshot {
+            monotonic: Duration::from_secs(900),
+            boottime: Duration::from_secs(900),
+        };
+        assert_eq!(reversed.sleep_elapsed_since(earlier), Duration::ZERO);
+    }
+
+    #[test]
+    fn suspend_gate_prevents_double_suspend_after_wake() {
+        let base = SuspendGateInput {
+            suspend_allowed: true,
+            is_safety_trip: false,
+            lid_was_closed: true,
+            lid_closed_now: Some(true),
+            preparing_for_sleep: false,
+            sleep_elapsed_since_start: Duration::ZERO,
+        };
+        assert_eq!(evaluate_suspend_gate(base), SuspendDecision::Suspend);
+
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                suspend_allowed: false,
+                ..base
+            }),
+            SuspendDecision::SkipDisabled
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                preparing_for_sleep: true,
+                ..base
+            }),
+            SuspendDecision::SkipAlreadySuspending
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                sleep_elapsed_since_start: SUSPEND_ELAPSED_THRESHOLD,
+                is_safety_trip: true,
+                ..base
+            }),
+            SuspendDecision::SkipAlreadySlept
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                sleep_elapsed_since_start: SUSPEND_ELAPSED_THRESHOLD,
+                is_safety_trip: false,
+                ..base
+            }),
+            SuspendDecision::SkipAlreadySlept
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                is_safety_trip: true,
+                lid_was_closed: true,
+                lid_closed_now: Some(false),
+                ..base
+            }),
+            SuspendDecision::SkipLidOpened
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                is_safety_trip: true,
+                lid_was_closed: false,
+                lid_closed_now: Some(false),
+                ..base
+            }),
+            SuspendDecision::Suspend
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                is_safety_trip: false,
+                lid_was_closed: false,
+                lid_closed_now: Some(false),
+                ..base
+            }),
+            SuspendDecision::SkipLidOpened
+        );
+        assert_eq!(
+            evaluate_suspend_gate(SuspendGateInput {
+                is_safety_trip: false,
+                lid_was_closed: true,
+                lid_closed_now: None,
+                ..base
+            }),
+            SuspendDecision::SkipLidOpened
+        );
     }
 
     #[test]

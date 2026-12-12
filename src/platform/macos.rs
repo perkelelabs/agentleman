@@ -307,6 +307,14 @@ pub fn play_sound_ex(kind: SoundKind, _force_unmute: bool) {
     }
 }
 
+pub fn suspend_clock_snapshot() -> Option<crate::state::SuspendClockSnapshot> {
+    None
+}
+
+pub fn is_preparing_for_sleep() -> Option<bool> {
+    None
+}
+
 pub fn suspend_system() -> Result<(), String> {
     let status = Command::new("pmset")
         .arg("sleepnow")

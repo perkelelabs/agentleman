@@ -2691,6 +2691,43 @@ pub fn play_sound_ex(kind: SoundKind, force_unmute: bool) {
     drop(guard);
 }
 
+fn read_clock_duration(clock_id: libc::clockid_t) -> Option<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts points to a valid mutable timespec struct.
+    if unsafe { libc::clock_gettime(clock_id, &mut ts) } != 0 {
+        return None;
+    }
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+pub fn suspend_clock_snapshot() -> Option<crate::state::SuspendClockSnapshot> {
+    Some(crate::state::SuspendClockSnapshot {
+        monotonic: read_clock_duration(libc::CLOCK_MONOTONIC)?,
+        boottime: read_clock_duration(libc::CLOCK_BOOTTIME)?,
+    })
+}
+
+pub fn is_preparing_for_sleep() -> Option<bool> {
+    let conn = Connection::system().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Manager", "PreparingForSleep"),
+        )
+        .ok()?;
+    let val: OwnedValue = reply.body().deserialize().ok()?;
+    bool::try_from(&val).ok()
+}
+
 pub fn suspend_system() -> Result<(), String> {
     let conn =
         Connection::system().map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;

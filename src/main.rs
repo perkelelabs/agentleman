@@ -30,7 +30,7 @@ use daemon::DaemonConfig;
 use platform::WakeGuard;
 use state::{
     ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction, LidTestTracker,
-    NetTracker, SoundKind, StopReason,
+    NetTracker, SoundKind, StopReason, SuspendDecision, SuspendGateInput, evaluate_suspend_gate,
 };
 
 const DIVIDER: &str = "──────────────────────────────────────────────────────────────────────";
@@ -1036,6 +1036,7 @@ fn main() -> ExitCode {
         drop(net_probe.take());
     }
 
+    let clock_before = platform::suspend_clock_snapshot();
     let lid_closed_now = platform::read_lid_closed().unwrap_or(false);
     let should_suspend = state.should_suspend_on_exit(&stop_reason, lid_closed_now);
     let held_mute = if should_suspend {
@@ -1043,9 +1044,6 @@ fn main() -> ExitCode {
     } else {
         None
     };
-
-    // Always release inhibitors and restore power profile BEFORE suspending
-    guard.release();
 
     match &stop_reason {
         StopReason::Interrupted => {
@@ -1072,10 +1070,6 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::Sleep);
                 }
-                drop(held_mute);
-                if let Err(e) = platform::suspend_system() {
-                    eprintln!("agentleman: suspend failed: {e}");
-                }
             }
         }
         StopReason::CommandFinished(code) => {
@@ -1094,10 +1088,6 @@ fn main() -> ExitCode {
                 if !cli.no_beep {
                     platform::play_sound(SoundKind::Sleep);
                 }
-                drop(held_mute);
-                if let Err(e) = platform::suspend_system() {
-                    eprintln!("[agentleman] suspend failed: {e}");
-                }
             }
         }
         StopReason::Overheat(temp) => {
@@ -1107,14 +1097,8 @@ fn main() -> ExitCode {
             );
             eprintln!("agentleman: THERMAL GUARD TRIPPED! {body}");
             platform::notify("agentleman: thermal guard!", &body, true);
-            if should_suspend {
-                if !cli.no_beep {
-                    platform::play_sound(SoundKind::UrgentSleep);
-                }
-                drop(held_mute);
-                if let Err(e) = platform::suspend_system() {
-                    eprintln!("agentleman: suspend failed: {e}");
-                }
+            if should_suspend && !cli.no_beep {
+                platform::play_sound(SoundKind::UrgentSleep);
             }
         }
         StopReason::LowBattery(pct) => {
@@ -1124,13 +1108,52 @@ fn main() -> ExitCode {
             );
             eprintln!("agentleman: BATTERY GUARD TRIPPED! {body}");
             platform::notify("agentleman: battery guard!", &body, true);
-            if should_suspend {
-                if !cli.no_beep {
-                    platform::play_sound(SoundKind::UrgentSleep);
+            if should_suspend && !cli.no_beep {
+                platform::play_sound(SoundKind::UrgentSleep);
+            }
+        }
+    }
+
+    // Always release inhibitors and restore power profile BEFORE suspending
+    guard.release();
+    drop(held_mute);
+
+    if should_suspend {
+        let is_safety_trip = matches!(
+            stop_reason,
+            StopReason::Overheat(_) | StopReason::LowBattery(_)
+        );
+        let sleep_elapsed_since_start = clock_before
+            .zip(platform::suspend_clock_snapshot())
+            .map_or(Duration::ZERO, |(before, now)| {
+                now.sleep_elapsed_since(before)
+            });
+        let decision = evaluate_suspend_gate(SuspendGateInput {
+            suspend_allowed: true,
+            is_safety_trip,
+            lid_was_closed: lid_closed_now,
+            lid_closed_now: platform::read_lid_closed(),
+            preparing_for_sleep: platform::is_preparing_for_sleep().unwrap_or(false),
+            sleep_elapsed_since_start,
+        });
+        match decision {
+            SuspendDecision::Suspend => {
+                if let Err(e) = platform::suspend_system()
+                    && !e.contains("OperationInProgress")
+                {
+                    let prefix =
+                        if has_child && matches!(stop_reason, StopReason::CommandFinished(_)) {
+                            "[agentleman]"
+                        } else {
+                            "agentleman:"
+                        };
+                    eprintln!("{prefix} suspend failed: {e}");
                 }
-                drop(held_mute);
-                if let Err(e) = platform::suspend_system() {
-                    eprintln!("agentleman: suspend failed: {e}");
+            }
+            SuspendDecision::SkipDisabled => {}
+            other => {
+                if let Some(reason) = other.skip_reason() {
+                    eprintln!("[agentleman] skipping suspend ({reason})");
                 }
             }
         }
