@@ -2009,9 +2009,15 @@ pub fn is_pid_alive(pid: u32) -> bool {
 /// process (`agy`, `claude`, or `codex`), inspect its argv/TTY/environ, and detect whether it is
 /// nested inside another agent CLI process.
 pub fn inspect_hook_host_process() -> HookHostProcess {
+    let ppid = unsafe { libc::getppid() as u32 };
+    inspect_hook_host_process_from(ppid)
+}
+
+/// Same as [`inspect_hook_host_process`], starting the `/proc` ancestor walk at `start_pid`.
+pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
     let mut host = HookHostProcess::default();
     let mut saw_non_agent_above_host = false;
-    let mut pid = unsafe { libc::getppid() as u32 };
+    let mut pid = start_pid;
 
     for _ in 0..32 {
         if pid <= 1 {

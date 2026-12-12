@@ -11,6 +11,7 @@ use crate::NetProbeGuard;
 use crate::bookkeeping::{
     AgentOutcome, AgentTurn, Bookkeeper, BookkeeperConfig, build_agent_restore_command,
     format_needs_input_notification, format_stop_notification, notification_id,
+    wrap_restore_command_with_launcher,
 };
 use crate::common::{WakeConfig, format_duration};
 use crate::ipc::{IpcRequest, IpcServer, socket_path};
@@ -477,13 +478,17 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 && let Some(restore_cmd) =
                                     build_agent_restore_command(&source, &id, &tui.args)
                             {
+                                let wrapped_cmd = wrap_restore_command_with_launcher(
+                                    &crate::launch::stable_agentleman_path(),
+                                    restore_cmd,
+                                );
                                 let sock = tui.kukka_socket.clone();
                                 thread::spawn(move || {
                                     let _ = crate::ipc::send_kukka_set_restore_command(
                                         sock.as_deref(),
                                         pane_id,
                                         Some(owner_pid),
-                                        &restore_cmd,
+                                        &wrapped_cmd,
                                         Duration::from_millis(150),
                                     );
                                 });

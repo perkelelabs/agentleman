@@ -2,6 +2,7 @@ mod bookkeeping;
 mod common;
 mod daemon;
 mod ipc;
+mod launch;
 mod platform;
 mod state;
 
@@ -19,11 +20,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use bookkeeping::{
     AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
-    HookFilterDecision, build_agent_restore_command, codex_config_has_trusted_hooks,
-    extract_hook_cwd, hook_stdout_response, is_codex_app_server_args, kukka_restore_owner_pid,
+    HookFilterDecision, build_agent_base_command, build_agent_restore_command,
+    codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, kukka_restore_owner_pid,
     merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
     parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
     remove_codex_hooks_json, render_systemd_unit, should_track_hook,
+    wrap_restore_command_with_launcher,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
@@ -455,6 +458,32 @@ enum SubCmd {
         /// Hook source identifier (agy, claude, codex, or auto)
         #[arg(long, default_value = "auto")]
         source: String,
+    },
+
+    /// Wait for network readiness, stagger cold-start bursts, and exec an agent CLI in place
+    Launch {
+        /// Command and arguments to run (separate with `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Update Kukka's per-pane restore command immediately for a live interactive agent session
+    SyncRestore {
+        /// Agent source identifier (agy, claude, or codex)
+        #[arg(long)]
+        source: String,
+
+        /// Current conversation or session ID (empty when a new unsaved session was started)
+        #[arg(long, default_value = "")]
+        id: String,
+
+        /// PID of the host agent process (defaults to parent PID)
+        #[arg(long)]
+        parent_pid: Option<u32>,
+
+        /// Optional stamp file path to update atomically after Kukka acknowledges
+        #[arg(long)]
+        stamp_file: Option<PathBuf>,
     },
 
     /// Show active and recently finished agents tracked by the daemon
@@ -1623,6 +1652,13 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             }
         }
         SubCmd::Hook { event, source } => run_hook(cli, HookEvent::from(*event), source),
+        SubCmd::Launch { command } => launch::run_launch(command),
+        SubCmd::SyncRestore {
+            source,
+            id,
+            parent_pid,
+            stamp_file,
+        } => run_sync_restore(source, id, *parent_pid, stamp_file.as_deref()),
         SubCmd::Agents => print_agents(),
         SubCmd::Clear => match ipc::send_clear(Duration::from_millis(500)) {
             Ok(resp) => {
@@ -1655,6 +1691,73 @@ fn detect_kukka_pane() -> Option<u64> {
     env::var("KUKKA_PANE")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn run_sync_restore(
+    source: &str,
+    id: &str,
+    parent_pid: Option<u32>,
+    stamp_file: Option<&Path>,
+) -> ExitCode {
+    let start_pid = parent_pid.unwrap_or_else(std::os::unix::process::parent_id);
+    let host = platform::inspect_hook_host_process_from(start_pid);
+    let Some(host_pid) = host.pid else {
+        return ExitCode::SUCCESS;
+    };
+    if host.has_agent_ancestor
+        || host.host_nested_delegate_env
+        || host.host_ignore_env
+        || host.has_tty == Some(false)
+        || is_non_interactive_agent_args_for(host.name.as_deref(), &host.args)
+    {
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(pane_id) = detect_kukka_pane().or(host.kukka_pane) else {
+        return ExitCode::SUCCESS;
+    };
+    let kukka_socket = env::var("KUKKA_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| host.kukka_socket.clone());
+
+    let trimmed_id = id.trim();
+    let restore_cmd = if trimmed_id.is_empty() {
+        build_agent_base_command(source, &host.args)
+    } else {
+        build_agent_restore_command(source, trimmed_id, &host.args)
+    };
+    let Some(restore_cmd) = restore_cmd else {
+        return ExitCode::SUCCESS;
+    };
+
+    let wrapped_cmd =
+        wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
+    let owner_pid = kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid);
+    if ipc::send_kukka_set_restore_command(
+        kukka_socket.as_deref(),
+        pane_id,
+        Some(owner_pid),
+        &wrapped_cmd,
+        Duration::from_millis(250),
+    )
+    .is_ok()
+        && let Some(stamp_path) = stamp_file
+    {
+        if let Some(parent) = stamp_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = stamp_path.with_extension(format!("tmp.{}", std::process::id()));
+        if fs::write(&tmp, format!("{host_pid}:{trimmed_id}")).is_ok() {
+            let _ = fs::rename(&tmp, stamp_path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn collect_hook_env_context(raw_stdin: &str) -> HookEnvContext {
@@ -1747,11 +1850,13 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         && let Some(restore_cmd) =
             build_agent_restore_command(action_source, action_id, restore_host_args)
     {
+        let wrapped_cmd =
+            wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
         if let Err(err) = ipc::send_kukka_set_restore_command(
             kukka_socket.as_deref(),
             pane_id,
             restore_owner_pid,
-            &restore_cmd,
+            &wrapped_cmd,
             Duration::from_millis(150),
         ) && parse_env_truthy(env::var("AGENTLEMAN_DEBUG").ok().as_deref())
         {

@@ -1312,6 +1312,40 @@ fn is_claude_variadic_flag(arg: &str) -> bool {
     )
 }
 
+/// Strips leading `[<*agentleman>, "launch", "--"]` prefixes (and repeats if nested).
+pub fn strip_agentleman_launch_prefix(mut argv: &[String]) -> &[String] {
+    while argv.len() >= 3
+        && path_basename(&argv[0]) == Some("agentleman")
+        && argv[1] == "launch"
+        && argv[2] == "--"
+    {
+        argv = &argv[3..];
+    }
+    argv
+}
+
+/// Idempotently wraps an interactive `agy`, `claude`, or `codex` restore command with
+/// `<launcher> launch -- <command...>` so reboots wait for network and stagger startups.
+pub fn wrap_restore_command_with_launcher(launcher: &Path, command: Vec<String>) -> Vec<String> {
+    let stripped = strip_agentleman_launch_prefix(&command);
+    let Some(first) = stripped.first() else {
+        return command;
+    };
+    if !matches!(path_basename(first), Some("agy" | "claude" | "codex")) {
+        return command;
+    }
+    let launcher_str = launcher
+        .to_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agentleman");
+    let mut out = Vec::with_capacity(stripped.len() + 3);
+    out.push(launcher_str.to_string());
+    out.push("launch".to_string());
+    out.push("--".to_string());
+    out.extend(stripped.iter().cloned());
+    out
+}
+
 /// Builds the argv that Kukka should run after a reboot/crash to resume an interactive
 /// `agy`, `claude`, or `codex` session in its pane, preserving user flags while replacing
 /// any prior `--resume` / `resume` target and stripping one-shot initial prompts.
@@ -1324,6 +1358,21 @@ pub fn build_agent_restore_command(
     if !is_valid_resume_session_id(sid) {
         return None;
     }
+    build_agent_command_inner(source, Some(sid), host_args)
+}
+
+/// Builds the base argv (without `--resume <id>`) for an interactive agent session when no
+/// saved session ID exists yet (e.g. right after `/new`).
+pub fn build_agent_base_command(source: &str, host_args: &[String]) -> Option<Vec<String>> {
+    build_agent_command_inner(source, None, host_args)
+}
+
+fn build_agent_command_inner(
+    source: &str,
+    session_id: Option<&str>,
+    host_args: &[String],
+) -> Option<Vec<String>> {
+    let host_args = strip_agentleman_launch_prefix(host_args);
 
     match source {
         "agy" => {
@@ -1371,8 +1420,10 @@ pub fn build_agent_restore_command(
                 out.push(host_args[i].clone());
                 i += 1;
             }
-            out.push("--resume".to_string());
-            out.push(sid.to_string());
+            if let Some(sid) = session_id {
+                out.push("--resume".to_string());
+                out.push(sid.to_string());
+            }
             Some(out)
         }
         "claude" => {
@@ -1446,8 +1497,10 @@ pub fn build_agent_restore_command(
                 // Drop bare positional initial prompt so reboot does not re-send it.
                 i += 1;
             }
-            out.push("--resume".to_string());
-            out.push(sid.to_string());
+            if let Some(sid) = session_id {
+                out.push("--resume".to_string());
+                out.push(sid.to_string());
+            }
             Some(out)
         }
         "codex" => {
@@ -1509,8 +1562,10 @@ pub fn build_agent_restore_command(
                 // Skip old session id or positional initial prompt.
                 i += 1;
             }
-            out.push("resume".to_string());
-            out.push(sid.to_string());
+            if let Some(sid) = session_id {
+                out.push("resume".to_string());
+                out.push(sid.to_string());
+            }
             Some(out)
         }
         _ => None,
@@ -3875,5 +3930,57 @@ mod tests {
         assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(100)), 100);
         assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(50)), 101);
         assert_eq!(kukka_restore_owner_pid(101, None, None), 101);
+    }
+
+    #[test]
+    fn launcher_prefix_stripping_wrapping_and_base_command_are_idempotent() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let launcher = Path::new("/home/mpa/.local/bin/agentleman");
+
+        let wrapped = wrap_restore_command_with_launcher(
+            launcher,
+            s(&["agy", "--dangerously-skip-permissions", "--resume", "abc"]),
+        );
+        assert_eq!(
+            wrapped,
+            s(&[
+                "/home/mpa/.local/bin/agentleman",
+                "launch",
+                "--",
+                "agy",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "abc",
+            ])
+        );
+
+        // Wrapping twice is idempotent
+        assert_eq!(
+            wrap_restore_command_with_launcher(launcher, wrapped.clone()),
+            wrapped
+        );
+
+        // Non-agent commands are untouched
+        assert_eq!(
+            wrap_restore_command_with_launcher(launcher, s(&["vim", "foo.rs"])),
+            s(&["vim", "foo.rs"])
+        );
+
+        // build_agent_restore_command strips launcher prefixes in host_args
+        assert_eq!(
+            build_agent_restore_command("agy", "new-id", &wrapped),
+            Some(s(&[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "new-id",
+            ]))
+        );
+
+        // build_agent_base_command strips --resume for /new sessions
+        assert_eq!(
+            build_agent_base_command("agy", &wrapped),
+            Some(s(&["agy", "--dangerously-skip-permissions"]))
+        );
     }
 }
