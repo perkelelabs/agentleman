@@ -26,7 +26,7 @@ use bookkeeping::{
     merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
     parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
     remove_codex_hooks_json, render_systemd_unit, should_track_hook,
-    wrap_restore_command_with_launcher,
+    wrap_codex_restore_with_agents, wrap_restore_command_with_launcher,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
@@ -1729,13 +1729,18 @@ fn run_sync_restore(
     } else {
         build_agent_restore_command(source, trimmed_id, &host.args)
     };
-    let Some(restore_cmd) = restore_cmd else {
+    let Some(mut restore_cmd) = restore_cmd else {
         return ExitCode::SUCCESS;
     };
 
+    if let Some(ref agents_path) = host.agents_proxy {
+        restore_cmd = wrap_codex_restore_with_agents(agents_path, restore_cmd);
+    }
     let wrapped_cmd =
         wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
-    let owner_pid = kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid);
+    let owner_pid = host
+        .outer_owner_pid
+        .unwrap_or_else(|| kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid));
     if ipc::send_kukka_set_restore_command(
         kukka_socket.as_deref(),
         pane_id,
@@ -1821,15 +1826,22 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     let restore_owner_pid = if is_codex_app_server {
         codex_tui.as_ref().and_then(|t| t.owner_pid)
     } else {
-        hook_ctx
-            .host
-            .pid
-            .map(|pid| kukka_restore_owner_pid(pid, hook_ctx.host.pgrp, hook_ctx.host.tpgid))
+        hook_ctx.host.outer_owner_pid.or_else(|| {
+            hook_ctx
+                .host
+                .pid
+                .map(|pid| kukka_restore_owner_pid(pid, hook_ctx.host.pgrp, hook_ctx.host.tpgid))
+        })
     };
     let restore_host_args: &[String] = if is_codex_app_server {
         codex_tui.as_ref().map_or(&[], |t| t.args.as_slice())
     } else {
         &hook_ctx.host.args
+    };
+    let agents_proxy: Option<&Path> = if is_codex_app_server {
+        codex_tui.as_ref().and_then(|t| t.agents_proxy.as_deref())
+    } else {
+        hook_ctx.host.agents_proxy.as_deref()
     };
 
     let (action_id, action_source) = match &action {
@@ -1847,9 +1859,12 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
     };
     if can_set_restore
         && let Some(pane_id) = pane
-        && let Some(restore_cmd) =
+        && let Some(mut restore_cmd) =
             build_agent_restore_command(action_source, action_id, restore_host_args)
     {
+        if let Some(agents_path) = agents_proxy {
+            restore_cmd = wrap_codex_restore_with_agents(agents_path, restore_cmd);
+        }
         let wrapped_cmd =
             wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
         if let Err(err) = ipc::send_kukka_set_restore_command(

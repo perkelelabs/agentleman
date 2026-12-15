@@ -859,6 +859,10 @@ pub struct HookHostProcess {
     /// Explicit opt-out/opt-in found in the hosting process environ (fallback if hook env was scrubbed).
     pub host_ignore_env: bool,
     pub host_force_env: bool,
+    /// Stable path to `agents` when the hosting `codex` process runs inside `agents codex` / `ai`.
+    pub agents_proxy: Option<PathBuf>,
+    /// Foreground owner PID of the outer `agents`/`ai` PTY proxy when present.
+    pub outer_owner_pid: Option<u32>,
 }
 
 /// Matched interactive Codex TUI metadata for a workspace directory.
@@ -874,6 +878,8 @@ pub struct CodexTuiMatch {
     pub args: Vec<String>,
     /// `true` when at least one matching interactive Codex TUI existed and all were ignored.
     pub all_ignored: bool,
+    /// Stable path to `agents` when the matched `codex` TUI runs inside `agents codex` / `ai`.
+    pub agents_proxy: Option<PathBuf>,
 }
 
 /// Pure environment + ancestor-process inputs used to distinguish interactive user agent
@@ -1324,14 +1330,60 @@ pub fn strip_agentleman_launch_prefix(mut argv: &[String]) -> &[String] {
     argv
 }
 
-/// Idempotently wraps an interactive `agy`, `claude`, or `codex` restore command with
-/// `<launcher> launch -- <command...>` so reboots wait for network and stagger startups.
+/// Returns `true` when `comm`/`args` represent an interactive `agents codex` or `ai` PTY proxy
+/// wrapping a child `codex` TUI process.
+pub fn is_agents_codex_proxy(comm: &str, args: &[String]) -> bool {
+    let argv0_base = args.first().and_then(|a| path_basename(a));
+    if argv0_base == Some("ai") || comm.trim() == "ai" {
+        return true;
+    }
+    (argv0_base == Some("agents") || comm.trim() == "agents")
+        && args.get(1).map(String::as_str) == Some("codex")
+}
+
+/// Extracts `(agents_program, inner_codex_args)` from `[<*agents>, "codex", ...]`.
+pub fn unwrap_agents_codex_args(args: &[String]) -> Option<(&str, &[String])> {
+    if args.len() >= 2 && path_basename(&args[0]) == Some("agents") && args[1] == "codex" {
+        Some((args[0].as_str(), &args[1..]))
+    } else {
+        None
+    }
+}
+
+/// Idempotently wraps a `codex` restore command with `[<agents_path>, "codex", ...]`.
+pub fn wrap_codex_restore_with_agents(agents_path: &Path, command: Vec<String>) -> Vec<String> {
+    let stripped = strip_agentleman_launch_prefix(&command);
+    if unwrap_agents_codex_args(stripped).is_some() {
+        return stripped.to_vec();
+    }
+    let Some(first) = stripped.first() else {
+        return command;
+    };
+    if path_basename(first) != Some("codex") {
+        return command;
+    }
+    let agents_str = agents_path
+        .to_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agents");
+    let mut out = Vec::with_capacity(stripped.len() + 2);
+    out.push(agents_str.to_string());
+    out.push("codex".to_string());
+    out.extend(stripped[1..].iter().cloned());
+    out
+}
+
+/// Idempotently wraps an interactive `agy`, `claude`, `codex`, or `agents codex` restore
+/// command with `<launcher> launch -- <command...>` so reboots wait for network and stagger
+/// startups.
 pub fn wrap_restore_command_with_launcher(launcher: &Path, command: Vec<String>) -> Vec<String> {
     let stripped = strip_agentleman_launch_prefix(&command);
     let Some(first) = stripped.first() else {
         return command;
     };
-    if !matches!(path_basename(first), Some("agy" | "claude" | "codex")) {
+    if !matches!(path_basename(first), Some("agy" | "claude" | "codex"))
+        && unwrap_agents_codex_args(stripped).is_none()
+    {
         return command;
     }
     let launcher_str = launcher
@@ -3981,6 +4033,65 @@ mod tests {
         assert_eq!(
             build_agent_base_command("agy", &wrapped),
             Some(s(&["agy", "--dangerously-skip-permissions"]))
+        );
+    }
+
+    #[test]
+    fn agents_codex_proxy_detection_and_wrapping_work() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(is_agents_codex_proxy("ai", &s(&["ai"])));
+        assert!(is_agents_codex_proxy(
+            "agents",
+            &s(&[
+                "/home/mpa/.local/bin/agents",
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox"
+            ])
+        ));
+        assert!(!is_agents_codex_proxy("agents", &s(&["agents", "doctor"])));
+        assert!(!is_agents_codex_proxy("bash", &s(&["bash"])));
+
+        let raw_codex = s(&[
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "resume",
+            "01a27540-134b-7341-9f68-b9edfeb9db6b",
+        ]);
+        let agents_bin = Path::new("/home/mpa/.local/bin/agents");
+        let proxied = wrap_codex_restore_with_agents(agents_bin, raw_codex);
+        assert_eq!(
+            proxied,
+            s(&[
+                "/home/mpa/.local/bin/agents",
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+                "01a27540-134b-7341-9f68-b9edfeb9db6b",
+            ])
+        );
+        assert_eq!(
+            wrap_codex_restore_with_agents(agents_bin, proxied.clone()),
+            proxied
+        );
+
+        let launcher = Path::new("/home/mpa/.local/bin/agentleman");
+        let full = wrap_restore_command_with_launcher(launcher, proxied.clone());
+        assert_eq!(
+            full,
+            s(&[
+                "/home/mpa/.local/bin/agentleman",
+                "launch",
+                "--",
+                "/home/mpa/.local/bin/agents",
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+                "01a27540-134b-7341-9f68-b9edfeb9db6b",
+            ])
+        );
+        assert_eq!(
+            unwrap_agents_codex_args(&proxied),
+            Some(("/home/mpa/.local/bin/agents", &proxied[1..]))
         );
     }
 }

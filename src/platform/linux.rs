@@ -19,9 +19,10 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::bookkeeping::{
     CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
-    classify_agent_cli_process, codex_effective_cwd, is_codex_app_server_args,
-    is_non_interactive_agent_args_for, kukka_restore_owner_pid, lookup_proc_environ,
-    parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids, select_unique_kukka_pane,
+    classify_agent_cli_process, codex_effective_cwd, is_agents_codex_proxy,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, kukka_restore_owner_pid,
+    lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids,
+    select_unique_kukka_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::ipc::IpcRequest;
@@ -2005,6 +2006,63 @@ pub fn is_pid_alive(pid: u32) -> bool {
     )
 }
 
+fn stable_agents_path_from(exe: Option<PathBuf>) -> PathBuf {
+    if let Some(home) = env::var_os("HOME").filter(|s| !s.is_empty()) {
+        let local = PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("agents");
+        if local.is_file() {
+            return local;
+        }
+    }
+    if let Some(path) = exe
+        && !path.to_string_lossy().ends_with(" (deleted)")
+        && path.file_name().and_then(|s| s.to_str()) == Some("agents")
+    {
+        return path;
+    }
+    PathBuf::from("agents")
+}
+
+fn inspect_agents_codex_parent(
+    child_ppid: u32,
+    child_pane: Option<u64>,
+) -> Option<(u32, Option<u64>, Option<PathBuf>, PathBuf)> {
+    if child_ppid <= 1 {
+        return None;
+    }
+    let proc_dir = format!("/proc/{child_ppid}");
+    let stat = fs::read_to_string(format!("{proc_dir}/stat")).ok()?;
+    let (_, pgrp, tty_nr, tpgid) = parse_proc_stat_ids(&stat)?;
+    if tty_nr == 0 {
+        return None;
+    }
+    let comm = fs::read_to_string(format!("{proc_dir}/comm")).unwrap_or_default();
+    let cmdline = fs::read(format!("{proc_dir}/cmdline")).ok()?;
+    let args = parse_proc_cmdline(&cmdline);
+    if !is_agents_codex_proxy(&comm, &args) {
+        return None;
+    }
+    let env_bytes = fs::read(format!("{proc_dir}/environ")).unwrap_or_default();
+    let parent_pane =
+        lookup_proc_environ(&env_bytes, "KUKKA_PANE").and_then(|s| s.trim().parse::<u64>().ok());
+    if child_pane.is_some() && parent_pane.is_some() && child_pane != parent_pane {
+        return None;
+    }
+    let parent_socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let exe = fs::read_link(format!("{proc_dir}/exe")).ok();
+    Some((
+        kukka_restore_owner_pid(child_ppid, Some(pgrp), Some(tpgid)),
+        parent_pane.or(child_pane),
+        parent_socket,
+        stable_agents_path_from(exe),
+    ))
+}
+
 /// Walks Linux `/proc` ancestors starting from our parent PID to find the hosting agent CLI
 /// process (`agy`, `claude`, or `codex`), inspect its argv/TTY/environ, and detect whether it is
 /// nested inside another agent CLI process.
@@ -2066,6 +2124,21 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                 break;
             }
         } else if host.pid.is_some() {
+            if !saw_non_agent_above_host
+                && host.name.as_deref() == Some("codex")
+                && host.agents_proxy.is_none()
+                && let Some((owner_pid, proxy_pane, proxy_socket, agents_path)) =
+                    inspect_agents_codex_parent(pid, host.kukka_pane)
+            {
+                host.outer_owner_pid = Some(owner_pid);
+                host.agents_proxy = Some(agents_path);
+                if host.kukka_pane.is_none() {
+                    host.kukka_pane = proxy_pane;
+                }
+                if host.kukka_socket.is_none() {
+                    host.kukka_socket = proxy_socket;
+                }
+            }
             saw_non_agent_above_host = true;
         }
 
@@ -2095,6 +2168,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
         socket: Option<PathBuf>,
         owner_pid: u32,
         args: Vec<String>,
+        agents_proxy: Option<PathBuf>,
     }
 
     let mut candidates = Vec::new();
@@ -2120,7 +2194,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
         let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
             continue;
         };
-        let Some((_, pgrp, tty_nr, tpgid)) = parse_proc_stat_ids(&stat) else {
+        let Some((ppid, pgrp, tty_nr, tpgid)) = parse_proc_stat_ids(&stat) else {
             continue;
         };
         if tty_nr == 0 {
@@ -2147,19 +2221,32 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
             continue;
         }
         let env_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
-        let pane = lookup_proc_environ(&env_bytes, "KUKKA_PANE")
+        let mut pane = lookup_proc_environ(&env_bytes, "KUKKA_PANE")
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
+        let mut socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let ignored = parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_IGNORE"))
             || parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_DISABLE"));
+        let mut owner_pid = kukka_restore_owner_pid(pid, Some(pgrp), Some(tpgid));
+        let mut agents_proxy = None;
+        if let Some((outer_owner, resolved_pane, parent_socket, agents_path)) =
+            inspect_agents_codex_parent(ppid, pane)
+        {
+            pane = resolved_pane;
+            if socket.is_none() {
+                socket = parent_socket;
+            }
+            owner_pid = outer_owner;
+            agents_proxy = Some(agents_path);
+        }
         candidates.push(Candidate {
             pane,
             socket,
-            owner_pid: kukka_restore_owner_pid(pid, Some(pgrp), Some(tpgid)),
+            owner_pid,
             args,
+            agents_proxy,
         });
         ignored_flags.push(ignored);
     }
@@ -2175,6 +2262,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
             owner_pid: Some(c.owner_pid),
             args: c.args,
             all_ignored,
+            agents_proxy: c.agents_proxy,
         },
         None => CodexTuiMatch {
             kukka_pane: unique_pane,

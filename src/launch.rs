@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bookkeeping::{
     is_codex_app_server_args, is_non_interactive_agent_args_for, parse_env_truthy,
-    strip_agentleman_launch_prefix, wrap_restore_command_with_launcher,
+    strip_agentleman_launch_prefix, unwrap_agents_codex_args, wrap_restore_command_with_launcher,
 };
 
 const BURST_WINDOW_MS: u64 = 15_000;
@@ -43,7 +43,10 @@ impl LaunchState {
     }
 
     pub fn format(self) -> String {
-        format!("{} {} {}\n", self.burst_start_ms, self.slot, self.last_exec_ms)
+        format!(
+            "{} {} {}\n",
+            self.burst_start_ms, self.slot, self.last_exec_ms
+        )
     }
 }
 
@@ -58,6 +61,24 @@ pub fn auth_probe_target(program: &str) -> Option<(&'static str, u16)> {
         "codex" => Some(("auth.openai.com", 443)),
         _ => None,
     }
+}
+
+/// Resolves the network auth probe target for an `agentleman launch -- <argv...>` command,
+/// including `agents codex ...` proxy invocations.
+pub fn auth_probe_target_for_argv(argv: &[String]) -> Option<(&'static str, u16)> {
+    if unwrap_agents_codex_args(argv).is_some() {
+        return Some(("auth.openai.com", 443));
+    }
+    argv.first().and_then(|p| auth_probe_target(p))
+}
+
+/// Returns the stagger bucket name for `agentleman launch -- <argv...>`.
+pub fn agent_stagger_name(argv: &[String]) -> Option<&str> {
+    if unwrap_agents_codex_args(argv).is_some() {
+        return Some("codex");
+    }
+    argv.first()
+        .and_then(|p| Path::new(p.trim()).file_name()?.to_str())
 }
 
 /// Pure burst stagger scheduler: slot 0 starts immediately (`Duration::ZERO`), slot 1 waits
@@ -106,25 +127,20 @@ pub fn sanitize_agy_resume_args(argv: Vec<String>, app_data_dir: &Path) -> Vec<S
     if argv.is_empty() {
         return argv;
     }
-    let is_agy = Path::new(&argv[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        == Some("agy");
+    let is_agy = Path::new(&argv[0]).file_name().and_then(|s| s.to_str()) == Some("agy");
     if !is_agy || argv.iter().any(|a| a == "--remote-agent") {
         return argv;
     }
 
     let conv_dir = app_data_dir.join("conversations");
-    let has_any_local_conv = fs::read_dir(&conv_dir)
-        .ok()
-        .is_some_and(|entries| {
-            entries.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| matches!(ext, "db" | "pb"))
-            })
-        });
+    let has_any_local_conv = fs::read_dir(&conv_dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            e.path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "db" | "pb"))
+        })
+    });
     if !has_any_local_conv {
         return argv;
     }
@@ -387,7 +403,10 @@ fn default_agy_app_data_dir() -> Option<PathBuf> {
 /// over `current_exe()`, which could be transient or inside a container mount).
 pub fn stable_agentleman_path() -> PathBuf {
     if let Some(home) = env::var_os("HOME").filter(|s| !s.is_empty()) {
-        let local = PathBuf::from(home).join(".local").join("bin").join("agentleman");
+        let local = PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("agentleman");
         if local.is_file() {
             return local;
         }
@@ -406,9 +425,11 @@ pub fn should_register_kukka_restore_before_exec(
     if ignore_env || parse_env_truthy(nested_delegate) {
         return None;
     }
-    let first = argv.first()?;
-    auth_probe_target(first)?;
-    if is_non_interactive_agent_args_for(None, argv) || is_codex_app_server_args(argv) {
+    auth_probe_target_for_argv(argv)?;
+    let effective_args = unwrap_agents_codex_args(argv).map_or(argv, |(_, inner)| inner);
+    if is_non_interactive_agent_args_for(None, effective_args)
+        || is_codex_app_server_args(effective_args)
+    {
         return None;
     }
     kukka_pane
@@ -453,13 +474,11 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
     }
 
     let mut argv = stripped.to_vec();
-    let is_online_agent = auth_probe_target(&argv[0]).is_some();
-    if is_online_agent {
-        wait_for_network(
-            auth_probe_target(&argv[0]).expect("checked").0,
-            auth_probe_target(&argv[0]).expect("checked").1,
-        );
-        if let Some(base) = Path::new(&argv[0]).file_name().and_then(|s| s.to_str()) {
+    let probe_target = auth_probe_target_for_argv(&argv);
+    let is_online_agent = probe_target.is_some();
+    if let Some((host, port)) = probe_target {
+        wait_for_network(host, port);
+        if let Some(base) = agent_stagger_name(&argv) {
             reserve_and_wait_stagger(base);
         }
     }
@@ -482,7 +501,10 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
         let fallback = PathBuf::from(home).join(".local").join("bin").join(program);
         if fallback.is_file() {
             let err2 = Command::new(&fallback).args(args).exec();
-            eprintln!("agentleman launch: failed to exec {}: {err2}", fallback.display());
+            eprintln!(
+                "agentleman launch: failed to exec {}: {err2}",
+                fallback.display()
+            );
             return ExitCode::FAILURE;
         }
     }
@@ -500,12 +522,18 @@ mod tests {
 
     #[test]
     fn auth_probe_target_maps_known_online_agents() {
-        assert_eq!(auth_probe_target("agy"), Some(("oauth2.googleapis.com", 443)));
+        assert_eq!(
+            auth_probe_target("agy"),
+            Some(("oauth2.googleapis.com", 443))
+        );
         assert_eq!(
             auth_probe_target("/home/mpa/.local/bin/agy"),
             Some(("oauth2.googleapis.com", 443))
         );
-        assert_eq!(auth_probe_target("claude"), Some(("api.anthropic.com", 443)));
+        assert_eq!(
+            auth_probe_target("claude"),
+            Some(("api.anthropic.com", 443))
+        );
         assert_eq!(auth_probe_target("codex"), Some(("auth.openai.com", 443)));
         assert_eq!(auth_probe_target("/usr/bin/true"), None);
         assert_eq!(auth_probe_target("zsh"), None);
@@ -564,23 +592,35 @@ mod tests {
 
         assert_eq!(
             sanitize_agy_resume_args(
-                s(&["agy", "--dangerously-skip-permissions", "--resume", "missing-id"]),
+                s(&[
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    "missing-id"
+                ]),
                 &tmp
             ),
             s(&["agy", "--dangerously-skip-permissions"])
         );
         assert_eq!(
             sanitize_agy_resume_args(
-                s(&["agy", "--dangerously-skip-permissions", "--resume", "existing-id"]),
+                s(&[
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    "existing-id"
+                ]),
                 &tmp
             ),
-            s(&["agy", "--dangerously-skip-permissions", "--resume", "existing-id"])
+            s(&[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "existing-id"
+            ])
         );
         assert_eq!(
-            sanitize_agy_resume_args(
-                s(&["agy", "--resume=brain-only-id"]),
-                &tmp
-            ),
+            sanitize_agy_resume_args(s(&["agy", "--resume=brain-only-id"]), &tmp),
             s(&["agy", "--resume=brain-only-id"])
         );
         assert_eq!(
@@ -638,6 +678,32 @@ mod tests {
                 Some("7"),
                 None,
                 true,
+            ),
+            None
+        );
+
+        let proxied_codex = s(&[
+            "/home/mpa/.local/bin/agents",
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "resume",
+            "01a27540-134b-7341-9f68-b9edfeb9db6b",
+        ]);
+        assert_eq!(
+            auth_probe_target_for_argv(&proxied_codex),
+            Some(("auth.openai.com", 443))
+        );
+        assert_eq!(agent_stagger_name(&proxied_codex), Some("codex"));
+        assert_eq!(
+            should_register_kukka_restore_before_exec(&proxied_codex, Some("11"), None, false),
+            Some(11)
+        );
+        assert_eq!(
+            should_register_kukka_restore_before_exec(
+                &s(&["agents", "codex", "exec", "hi"]),
+                Some("11"),
+                None,
+                false,
             ),
             None
         );
