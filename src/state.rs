@@ -836,34 +836,29 @@ impl GuardState {
             };
         }
 
-        // Only enforce thermal and battery suspend guards when closed-lid mode is engaged
+        // Thermal guard with grace period (only enforced while closed-lid mode is engaged)
         let engaged = reading.lid_closed.or(self.last_lid_closed).unwrap_or(true);
-        if !engaged {
-            self.overheat_since = None;
-            return GuardEvaluation {
-                stop: None,
-                overheat_warning: false,
-            };
-        }
-
-        // Thermal guard with grace period
-        if let Some(max_temp) = self.config.max_temp_c {
-            if let Some(temp) = reading.temp_c {
-                if temp >= max_temp {
-                    let since = *self.overheat_since.get_or_insert(elapsed);
-                    if elapsed.saturating_sub(since) >= self.config.temp_grace {
-                        return GuardEvaluation {
-                            stop: Some(StopReason::Overheat(temp)),
-                            overheat_warning: true,
-                        };
+        if engaged {
+            if let Some(max_temp) = self.config.max_temp_c {
+                if let Some(temp) = reading.temp_c {
+                    if temp >= max_temp {
+                        let since = *self.overheat_since.get_or_insert(elapsed);
+                        if elapsed.saturating_sub(since) >= self.config.temp_grace {
+                            return GuardEvaluation {
+                                stop: Some(StopReason::Overheat(temp)),
+                                overheat_warning: true,
+                            };
+                        }
+                    } else {
+                        self.overheat_since = None;
                     }
-                } else {
-                    self.overheat_since = None;
                 }
             }
+        } else {
+            self.overheat_since = None;
         }
 
-        // Battery guard (only while actively discharging)
+        // Battery guard (enforced regardless of lid state while actively discharging)
         if let Some(min_batt) = self.config.min_battery_pct {
             if reading.is_discharging() {
                 if let Some(pct) = reading.battery_pct {
@@ -1213,31 +1208,54 @@ mod tests {
     fn safety_guards_do_not_trip_while_lid_is_open() {
         let mut state = GuardState::new(default_config(), Some(false));
 
-        // Low battery and high temp while lid is open should NOT suspend
-        let hot_low = SensorReading {
+        // High temp with adequate battery while lid is open should NOT trip or warn
+        let hot_ok = SensorReading {
             temp_c: Some(95.0),
-            battery_pct: Some(10),
+            battery_pct: Some(80),
             battery_status: Some("Discharging".to_string()),
             lid_closed: Some(false),
             ..SensorReading::default()
         };
-        let ev = state.on_sensor_sample(Duration::from_secs(0), &hot_low);
+        let ev = state.on_sensor_sample(Duration::from_secs(0), &hot_ok);
         assert_eq!(ev.stop, None);
         assert!(!ev.overheat_warning);
-        let ev = state.on_sensor_sample(Duration::from_secs(30), &hot_low);
+        let ev = state.on_sensor_sample(Duration::from_secs(30), &hot_ok);
         assert_eq!(ev.stop, None);
         assert!(!ev.overheat_warning);
 
-        // Once the lid closes, battery guard trips immediately
+        // Low battery while charging with lid open should NOT trip
+        let low_charging = SensorReading {
+            temp_c: Some(60.0),
+            battery_pct: Some(10),
+            battery_status: Some("Charging".to_string()),
+            lid_closed: Some(false),
+            ..SensorReading::default()
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(31), &low_charging);
+        assert_eq!(ev.stop, None);
+
+        // Low battery while actively discharging with lid open DOES trip
+        let low_discharging = SensorReading {
+            battery_status: Some("Discharging".to_string()),
+            ..low_charging
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(32), &low_discharging);
+        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
+
+        // Once the lid closes, thermal guard activates normally
         assert_eq!(
             state.on_lid_reading(Some(true)),
             LidAction::EnteredClosed { lock_screen: true }
         );
-        let mut closed_low = hot_low.clone();
-        closed_low.temp_c = Some(60.0);
-        closed_low.lid_closed = Some(true);
-        let ev = state.on_sensor_sample(Duration::from_secs(32), &closed_low);
-        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
+        let closed_hot = SensorReading {
+            lid_closed: Some(true),
+            ..hot_ok
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(40), &closed_hot);
+        assert_eq!(ev.stop, None);
+        assert!(ev.overheat_warning);
+        let ev = state.on_sensor_sample(Duration::from_secs(56), &closed_hot);
+        assert_eq!(ev.stop, Some(StopReason::Overheat(95.0)));
     }
 
     #[test]

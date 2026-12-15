@@ -2149,6 +2149,9 @@ fn run_install(
                     let reload = Command::new("systemctl")
                         .args(["--user", "daemon-reload"])
                         .status();
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "disable", "agentleman.service"])
+                        .status();
                     let enable = Command::new("systemctl")
                         .args(["--user", "enable", "agentleman.service"])
                         .status();

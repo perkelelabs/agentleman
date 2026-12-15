@@ -2099,8 +2099,7 @@ pub fn render_systemd_unit(binary_path: &str) -> String {
     format!(
         "[Unit]\n\
 Description=agentleman - Keep laptop awake with lid closed while AI agents run\n\
-PartOf=graphical-session.target\n\
-After=graphical-session.target\n\
+After=dbus.socket\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -2109,7 +2108,7 @@ Restart=on-failure\n\
 RestartSec=2\n\
 \n\
 [Install]\n\
-WantedBy=graphical-session.target\n"
+WantedBy=default.target\n"
     )
 }
 
@@ -4093,5 +4092,13 @@ mod tests {
             unwrap_agents_codex_args(&proxied),
             Some(("/home/mpa/.local/bin/agents", &proxied[1..]))
         );
+    }
+
+    #[test]
+    fn systemd_unit_survives_graphical_session_crash() {
+        let unit = render_systemd_unit("/home/mpa/.local/bin/agentleman");
+        assert!(unit.contains("After=dbus.socket\n"));
+        assert!(unit.contains("WantedBy=default.target\n"));
+        assert!(!unit.contains("graphical-session.target"));
     }
 }
