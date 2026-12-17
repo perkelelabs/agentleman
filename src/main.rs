@@ -1179,7 +1179,6 @@ fn main() -> ExitCode {
         let decision = evaluate_suspend_gate(SuspendGateInput {
             suspend_allowed: true,
             is_safety_trip,
-            lid_was_closed: lid_closed_now,
             lid_closed_now: platform::read_lid_closed(),
             preparing_for_sleep: platform::is_preparing_for_sleep().unwrap_or(false),
             sleep_elapsed_since_start,

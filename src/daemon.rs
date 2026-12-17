@@ -728,7 +728,6 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 let eval = guard_state.on_sensor_sample(now, &reading);
                 if let Some(reason) = eval.stop {
                     let clock_before = platform::suspend_clock_snapshot();
-                    let lid_was_closed = platform::read_lid_closed().unwrap_or(false);
                     let is_safety_trip =
                         matches!(reason, StopReason::Overheat(_) | StopReason::LowBattery(_));
                     bookkeeper.on_safety_trip();
@@ -743,7 +742,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         true,
                     );
                     if is_safety_trip {
-                        maybe_suspend_after_disarm(&cfg, clock_before, lid_was_closed, true);
+                        maybe_suspend_after_disarm(&cfg, clock_before, true);
                     }
                     continue;
                 }
@@ -804,7 +803,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     &cfg.ping_host,
                     true,
                 );
-                maybe_suspend_after_disarm(&cfg, clock_before, lid_was_closed, false);
+                maybe_suspend_after_disarm(&cfg, clock_before, false);
             } else if tick.should_release_guard_now {
                 sync_guard(
                     &bookkeeper,
@@ -880,7 +879,6 @@ fn notify_safety_trip(cfg: &DaemonConfig, reason: &StopReason) {
 fn maybe_suspend_after_disarm(
     cfg: &DaemonConfig,
     clock_before: Option<SuspendClockSnapshot>,
-    lid_was_closed: bool,
     is_safety_trip: bool,
 ) {
     let sleep_elapsed_since_start = clock_before
@@ -891,7 +889,6 @@ fn maybe_suspend_after_disarm(
     let decision = evaluate_suspend_gate(SuspendGateInput {
         suspend_allowed: !cfg.no_suspend,
         is_safety_trip,
-        lid_was_closed,
         lid_closed_now: platform::read_lid_closed(),
         preparing_for_sleep: platform::is_preparing_for_sleep().unwrap_or(false),
         sleep_elapsed_since_start,

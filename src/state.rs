@@ -836,29 +836,34 @@ impl GuardState {
             };
         }
 
-        // Thermal guard with grace period (only enforced while closed-lid mode is engaged)
+        // Only enforce thermal and battery suspend guards when closed-lid mode is engaged
         let engaged = reading.lid_closed.or(self.last_lid_closed).unwrap_or(true);
-        if engaged {
-            if let Some(max_temp) = self.config.max_temp_c {
-                if let Some(temp) = reading.temp_c {
-                    if temp >= max_temp {
-                        let since = *self.overheat_since.get_or_insert(elapsed);
-                        if elapsed.saturating_sub(since) >= self.config.temp_grace {
-                            return GuardEvaluation {
-                                stop: Some(StopReason::Overheat(temp)),
-                                overheat_warning: true,
-                            };
-                        }
-                    } else {
-                        self.overheat_since = None;
-                    }
-                }
-            }
-        } else {
+        if !engaged {
             self.overheat_since = None;
+            return GuardEvaluation {
+                stop: None,
+                overheat_warning: false,
+            };
         }
 
-        // Battery guard (enforced regardless of lid state while actively discharging)
+        // Thermal guard with grace period
+        if let Some(max_temp) = self.config.max_temp_c {
+            if let Some(temp) = reading.temp_c {
+                if temp >= max_temp {
+                    let since = *self.overheat_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(since) >= self.config.temp_grace {
+                        return GuardEvaluation {
+                            stop: Some(StopReason::Overheat(temp)),
+                            overheat_warning: true,
+                        };
+                    }
+                } else {
+                    self.overheat_since = None;
+                }
+            }
+        }
+
+        // Battery guard (only while actively discharging)
         if let Some(min_batt) = self.config.min_battery_pct {
             if reading.is_discharging() {
                 if let Some(pct) = reading.battery_pct {
@@ -915,7 +920,6 @@ pub const SUSPEND_ELAPSED_THRESHOLD: Duration = Duration::from_secs(2);
 pub struct SuspendGateInput {
     pub suspend_allowed: bool,
     pub is_safety_trip: bool,
-    pub lid_was_closed: bool,
     pub lid_closed_now: Option<bool>,
     pub preparing_for_sleep: bool,
     pub sleep_elapsed_since_start: Duration,
@@ -959,7 +963,7 @@ pub fn evaluate_suspend_gate(input: SuspendGateInput) -> SuspendDecision {
         return SuspendDecision::SkipAlreadySlept;
     }
     if input.is_safety_trip {
-        if input.lid_was_closed && input.lid_closed_now == Some(false) {
+        if input.lid_closed_now == Some(false) {
             return SuspendDecision::SkipLidOpened;
         }
     } else if input.lid_closed_now != Some(true) {
@@ -1208,54 +1212,59 @@ mod tests {
     fn safety_guards_do_not_trip_while_lid_is_open() {
         let mut state = GuardState::new(default_config(), Some(false));
 
-        // High temp with adequate battery while lid is open should NOT trip or warn
-        let hot_ok = SensorReading {
+        // High temp AND low discharging battery while lid is open should NOT trip or warn
+        let hot_low = SensorReading {
             temp_c: Some(95.0),
-            battery_pct: Some(80),
-            battery_status: Some("Discharging".to_string()),
-            lid_closed: Some(false),
-            ..SensorReading::default()
-        };
-        let ev = state.on_sensor_sample(Duration::from_secs(0), &hot_ok);
-        assert_eq!(ev.stop, None);
-        assert!(!ev.overheat_warning);
-        let ev = state.on_sensor_sample(Duration::from_secs(30), &hot_ok);
-        assert_eq!(ev.stop, None);
-        assert!(!ev.overheat_warning);
-
-        // Low battery while charging with lid open should NOT trip
-        let low_charging = SensorReading {
-            temp_c: Some(60.0),
             battery_pct: Some(10),
-            battery_status: Some("Charging".to_string()),
+            battery_status: Some("Discharging".to_string()),
             lid_closed: Some(false),
             ..SensorReading::default()
         };
-        let ev = state.on_sensor_sample(Duration::from_secs(31), &low_charging);
+        let ev = state.on_sensor_sample(Duration::from_secs(0), &hot_low);
         assert_eq!(ev.stop, None);
+        assert!(!ev.overheat_warning);
+        let ev = state.on_sensor_sample(Duration::from_secs(30), &hot_low);
+        assert_eq!(ev.stop, None);
+        assert!(!ev.overheat_warning);
 
-        // Low battery while actively discharging with lid open DOES trip
-        let low_discharging = SensorReading {
-            battery_status: Some("Discharging".to_string()),
-            ..low_charging
-        };
-        let ev = state.on_sensor_sample(Duration::from_secs(32), &low_discharging);
-        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
-
-        // Once the lid closes, thermal guard activates normally
+        // Once the lid closes, battery guard trips immediately
         assert_eq!(
             state.on_lid_reading(Some(true)),
             LidAction::EnteredClosed { lock_screen: true }
         );
-        let closed_hot = SensorReading {
+        let closed_low = SensorReading {
+            temp_c: Some(60.0),
             lid_closed: Some(true),
-            ..hot_ok
+            ..hot_low.clone()
         };
-        let ev = state.on_sensor_sample(Duration::from_secs(40), &closed_hot);
+        let ev = state.on_sensor_sample(Duration::from_secs(32), &closed_low);
+        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
+
+        // High temp with adequate battery while lid is closed trips after 15s grace
+        let closed_hot_ok = SensorReading {
+            battery_pct: Some(80),
+            lid_closed: Some(true),
+            ..hot_low
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(40), &closed_hot_ok);
         assert_eq!(ev.stop, None);
         assert!(ev.overheat_warning);
-        let ev = state.on_sensor_sample(Duration::from_secs(56), &closed_hot);
+        let ev = state.on_sensor_sample(Duration::from_secs(56), &closed_hot_ok);
         assert_eq!(ev.stop, Some(StopReason::Overheat(95.0)));
+    }
+
+    #[test]
+    fn battery_guard_trips_when_lid_state_is_unknown() {
+        let mut state = GuardState::new(default_config(), None);
+        let unknown_low = SensorReading {
+            temp_c: Some(50.0),
+            battery_pct: Some(10),
+            battery_status: Some("Discharging".to_string()),
+            lid_closed: None,
+            ..SensorReading::default()
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(1), &unknown_low);
+        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
     }
 
     #[test]
@@ -1390,7 +1399,6 @@ mod tests {
         let base = SuspendGateInput {
             suspend_allowed: true,
             is_safety_trip: false,
-            lid_was_closed: true,
             lid_closed_now: Some(true),
             preparing_for_sleep: false,
             sleep_elapsed_since_start: Duration::ZERO,
@@ -1430,7 +1438,6 @@ mod tests {
         assert_eq!(
             evaluate_suspend_gate(SuspendGateInput {
                 is_safety_trip: true,
-                lid_was_closed: true,
                 lid_closed_now: Some(false),
                 ..base
             }),
@@ -1439,8 +1446,7 @@ mod tests {
         assert_eq!(
             evaluate_suspend_gate(SuspendGateInput {
                 is_safety_trip: true,
-                lid_was_closed: false,
-                lid_closed_now: Some(false),
+                lid_closed_now: None,
                 ..base
             }),
             SuspendDecision::Suspend
@@ -1448,7 +1454,6 @@ mod tests {
         assert_eq!(
             evaluate_suspend_gate(SuspendGateInput {
                 is_safety_trip: false,
-                lid_was_closed: false,
                 lid_closed_now: Some(false),
                 ..base
             }),
@@ -1457,7 +1462,6 @@ mod tests {
         assert_eq!(
             evaluate_suspend_gate(SuspendGateInput {
                 is_safety_trip: false,
-                lid_was_closed: true,
                 lid_closed_now: None,
                 ..base
             }),
