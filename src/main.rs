@@ -486,6 +486,25 @@ enum SubCmd {
         stamp_file: Option<PathBuf>,
     },
 
+    /// Update Kukka's per-pane reported title immediately for a live interactive agent session
+    SyncTitle {
+        /// Agent source identifier (agy, claude, or codex)
+        #[arg(long)]
+        source: String,
+
+        /// Current session title (empty to clear back to the terminal title)
+        #[arg(long, default_value = "")]
+        title: String,
+
+        /// PID of the host agent process (defaults to parent PID)
+        #[arg(long)]
+        parent_pid: Option<u32>,
+
+        /// Optional stamp file path to update atomically after Kukka acknowledges
+        #[arg(long)]
+        stamp_file: Option<PathBuf>,
+    },
+
     /// Show active and recently finished agents tracked by the daemon
     Agents,
 
@@ -1659,6 +1678,12 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             parent_pid,
             stamp_file,
         } => run_sync_restore(source, id, *parent_pid, stamp_file.as_deref()),
+        SubCmd::SyncTitle {
+            source: _,
+            title,
+            parent_pid,
+            stamp_file,
+        } => run_sync_title(title, *parent_pid, stamp_file.as_deref()),
         SubCmd::Agents => print_agents(),
         SubCmd::Clear => match ipc::send_clear(Duration::from_millis(500)) {
             Ok(resp) => {
@@ -1693,73 +1718,120 @@ fn detect_kukka_pane() -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn run_sync_restore(
-    source: &str,
-    id: &str,
-    parent_pid: Option<u32>,
-    stamp_file: Option<&Path>,
-) -> ExitCode {
+fn write_stamp_atomically(stamp_path: &Path, contents: &str) {
+    if let Some(parent) = stamp_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = stamp_path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp, contents).is_ok() {
+        let _ = fs::rename(&tmp, stamp_path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+struct SyncHostTarget {
+    host_pid: u32,
+    pane_id: u64,
+    kukka_socket: Option<PathBuf>,
+    owner_pid: u32,
+    args: Vec<String>,
+    agents_proxy: Option<PathBuf>,
+}
+
+fn inspect_sync_host_target(parent_pid: Option<u32>) -> Option<SyncHostTarget> {
     let start_pid = parent_pid.unwrap_or_else(std::os::unix::process::parent_id);
     let host = platform::inspect_hook_host_process_from(start_pid);
-    let Some(host_pid) = host.pid else {
-        return ExitCode::SUCCESS;
-    };
+    let host_pid = host.pid?;
     if host.has_agent_ancestor
         || host.host_nested_delegate_env
         || host.host_ignore_env
         || host.has_tty == Some(false)
         || is_non_interactive_agent_args_for(host.name.as_deref(), &host.args)
     {
-        return ExitCode::SUCCESS;
+        return None;
     }
 
-    let Some(pane_id) = detect_kukka_pane().or(host.kukka_pane) else {
-        return ExitCode::SUCCESS;
-    };
+    let pane_id = detect_kukka_pane().or(host.kukka_pane)?;
     let kukka_socket = env::var("KUKKA_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| host.kukka_socket.clone());
+        .or(host.kukka_socket);
+    let owner_pid = host
+        .outer_owner_pid
+        .unwrap_or_else(|| kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid));
+
+    Some(SyncHostTarget {
+        host_pid,
+        pane_id,
+        kukka_socket,
+        owner_pid,
+        args: host.args,
+        agents_proxy: host.agents_proxy,
+    })
+}
+
+fn run_sync_restore(
+    source: &str,
+    id: &str,
+    parent_pid: Option<u32>,
+    stamp_file: Option<&Path>,
+) -> ExitCode {
+    let Some(target) = inspect_sync_host_target(parent_pid) else {
+        return ExitCode::SUCCESS;
+    };
 
     let trimmed_id = id.trim();
     let restore_cmd = if trimmed_id.is_empty() {
-        build_agent_base_command(source, &host.args)
+        build_agent_base_command(source, &target.args)
     } else {
-        build_agent_restore_command(source, trimmed_id, &host.args)
+        build_agent_restore_command(source, trimmed_id, &target.args)
     };
     let Some(mut restore_cmd) = restore_cmd else {
         return ExitCode::SUCCESS;
     };
 
-    if let Some(ref agents_path) = host.agents_proxy {
+    if let Some(ref agents_path) = target.agents_proxy {
         restore_cmd = wrap_codex_restore_with_agents(agents_path, restore_cmd);
     }
     let wrapped_cmd =
         wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
-    let owner_pid = host
-        .outer_owner_pid
-        .unwrap_or_else(|| kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid));
     if ipc::send_kukka_set_restore_command(
-        kukka_socket.as_deref(),
-        pane_id,
-        Some(owner_pid),
+        target.kukka_socket.as_deref(),
+        target.pane_id,
+        Some(target.owner_pid),
         &wrapped_cmd,
         Duration::from_millis(250),
     )
     .is_ok()
         && let Some(stamp_path) = stamp_file
     {
-        if let Some(parent) = stamp_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = stamp_path.with_extension(format!("tmp.{}", std::process::id()));
-        if fs::write(&tmp, format!("{host_pid}:{trimmed_id}")).is_ok() {
-            let _ = fs::rename(&tmp, stamp_path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
+        write_stamp_atomically(stamp_path, &format!("{}:{trimmed_id}", target.host_pid));
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_sync_title(title: &str, parent_pid: Option<u32>, stamp_file: Option<&Path>) -> ExitCode {
+    let Some(target) = inspect_sync_host_target(parent_pid) else {
+        return ExitCode::SUCCESS;
+    };
+
+    let cleaned = ipc::sanitize_kukka_pane_title(title);
+    if ipc::send_kukka_set_pane_title(
+        target.kukka_socket.as_deref(),
+        target.pane_id,
+        Some(target.owner_pid),
+        cleaned.as_deref(),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+        && let Some(stamp_path) = stamp_file
+    {
+        let stamp_val = cleaned.as_deref().unwrap_or("");
+        write_stamp_atomically(stamp_path, &format!("{}:{stamp_val}", target.host_pid));
     }
 
     ExitCode::SUCCESS
@@ -2462,5 +2534,28 @@ mod tests {
 
         let c = Cli::try_parse_from(["agentleman", "--no-mute"]).unwrap();
         assert!(!c.wake_config().mute_on_lid);
+
+        let c = Cli::try_parse_from([
+            "agentleman",
+            "sync-title",
+            "--source",
+            "agy",
+            "--title",
+            "Session title",
+        ])
+        .unwrap();
+        match c.subcommand {
+            Some(SubCmd::SyncTitle { source, title, .. }) => {
+                assert_eq!(source, "agy");
+                assert_eq!(title, "Session title");
+            }
+            other => panic!("expected SyncTitle, got {other:?}"),
+        }
+
+        assert_eq!(
+            ipc::sanitize_kukka_pane_title("  Hello\tworld\n\x07 ").as_deref(),
+            Some("Hello world")
+        );
+        assert_eq!(ipc::sanitize_kukka_pane_title(" \n\t "), None);
     }
 }

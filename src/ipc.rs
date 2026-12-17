@@ -582,18 +582,12 @@ fn kukka_socket_owns_pane(
     Some(false)
 }
 
-/// Sends Kukka's `set-restore-command` IPC request so a pane restarts with the exact
-/// session resume command after a reboot or crash.
-pub fn send_kukka_set_restore_command(
+fn resolve_kukka_socket(
     socket_override: Option<&Path>,
     pane: u64,
     pid: Option<u32>,
-    command: &[String],
     timeout: Duration,
-) -> Result<(), String> {
-    if command.is_empty() {
-        return Err("empty restore command".to_string());
-    }
+) -> Result<PathBuf, String> {
     let env_socket = env::var("KUKKA_SOCKET").ok();
     let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
     let state_home = env::var("XDG_STATE_HOME").ok();
@@ -609,7 +603,7 @@ pub fn send_kukka_set_restore_command(
         return Err("no kukka socket path".to_string());
     }
     if authoritative {
-        return send_kukka_set_restore_command_to(&candidates[0], pane, pid, command, timeout);
+        return Ok(candidates.into_iter().next().unwrap());
     }
 
     let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
@@ -617,55 +611,31 @@ pub fn send_kukka_set_restore_command(
         return Err("no live kukka socket found".to_string());
     }
     if existing.len() == 1 {
-        return send_kukka_set_restore_command_to(&existing[0], pane, pid, command, timeout);
+        return Ok(existing.into_iter().next().unwrap());
     }
 
     // Multiple Kukka instances exist (e.g. Flatpak + native): match the instance whose pane
     // PID is an ancestor of `pid` (so colliding pane IDs never hit the wrong instance).
     let ancestors = pid.map(pid_ancestors).unwrap_or_default();
-    let mut fallback: Option<&Path> = None;
-    for path in &existing {
-        match kukka_socket_owns_pane(path, pane, &ancestors, timeout) {
-            Some(true) => {
-                return send_kukka_set_restore_command_to(path, pane, pid, command, timeout);
-            }
+    let mut fallback: Option<PathBuf> = None;
+    for path in existing {
+        match kukka_socket_owns_pane(&path, pane, &ancestors, timeout) {
+            Some(true) => return Ok(path),
             Some(false) => {}
             None => continue,
         }
         if fallback.is_none() && ancestors.is_empty() {
-            fallback = Some(path.as_path());
+            fallback = Some(path);
         }
     }
-    if let Some(path) = fallback {
-        return send_kukka_set_restore_command_to(path, pane, pid, command, timeout);
-    }
-    Err(format!("pane {pane} not found on any live kukka socket"))
+    fallback.ok_or_else(|| format!("pane {pane} not found on any live kukka socket"))
 }
 
-fn send_kukka_set_restore_command_to(
-    path: &Path,
-    pane: u64,
-    pid: Option<u32>,
-    command: &[String],
-    timeout: Duration,
-) -> Result<(), String> {
+fn send_kukka_ipc_request(path: &Path, payload: Value, timeout: Duration) -> Result<(), String> {
     let mut stream = UnixStream::connect(path)
         .map_err(|e| format!("failed to connect to kukka socket {}: {e}", path.display()))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-
-    let mut payload = json!({
-        "v": 1,
-        "id": 1,
-        "cmd": "set-restore-command",
-        "pane": pane,
-        "command": command,
-    });
-    if let Some(pid) = pid.filter(|&p| p != 0)
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("pid".to_string(), json!(pid));
-    }
 
     let line = format!("{payload}\n");
     stream
@@ -689,6 +659,96 @@ fn send_kukka_set_restore_command_to(
             .unwrap_or("unknown error");
         Err(format!("kukka ipc error: {err}"))
     }
+}
+
+/// Sanitizes a title string for Kukka's `set-pane-title` IPC (single line, no control chars).
+pub fn sanitize_kukka_pane_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn build_kukka_set_pane_title_payload(pane: u64, title: Option<&str>) -> Value {
+    let cleaned = title.and_then(sanitize_kukka_pane_title);
+    json!({
+        "v": 1,
+        "id": 1,
+        "cmd": "set-pane-title",
+        "pane": pane,
+        "title": cleaned,
+    })
+}
+
+/// Sends Kukka's `set-pane-title` IPC request so a pane's dynamic reported title follows the
+/// active agent session name without overwriting user-set tab titles.
+pub fn send_kukka_set_pane_title(
+    socket_override: Option<&Path>,
+    pane: u64,
+    pid: Option<u32>,
+    title: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let path = resolve_kukka_socket(socket_override, pane, pid, timeout)?;
+    send_kukka_set_pane_title_to(&path, pane, title, timeout)
+}
+
+fn send_kukka_set_pane_title_to(
+    path: &Path,
+    pane: u64,
+    title: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    send_kukka_ipc_request(
+        path,
+        build_kukka_set_pane_title_payload(pane, title),
+        timeout,
+    )
+}
+
+/// Sends Kukka's `set-restore-command` IPC request so a pane restarts with the exact
+/// session resume command after a reboot or crash.
+pub fn send_kukka_set_restore_command(
+    socket_override: Option<&Path>,
+    pane: u64,
+    pid: Option<u32>,
+    command: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("empty restore command".to_string());
+    }
+    let path = resolve_kukka_socket(socket_override, pane, pid, timeout)?;
+    send_kukka_set_restore_command_to(&path, pane, pid, command, timeout)
+}
+
+fn send_kukka_set_restore_command_to(
+    path: &Path,
+    pane: u64,
+    pid: Option<u32>,
+    command: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut payload = json!({
+        "v": 1,
+        "id": 1,
+        "cmd": "set-restore-command",
+        "pane": pane,
+        "command": command,
+    });
+    if let Some(pid) = pid.filter(|&p| p != 0)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("pid".to_string(), json!(pid));
+    }
+
+    send_kukka_ipc_request(path, payload, timeout)
 }
 
 #[cfg(test)]
@@ -788,5 +848,69 @@ mod tests {
         assert_eq!(req["pane"], json!(5));
         assert_eq!(req["pid"], json!(8245));
         assert_eq!(req["command"], json!(cmd));
+    }
+
+    #[test]
+    fn set_pane_title_payload_sanitizes_and_clears_on_empty() {
+        assert_eq!(
+            build_kukka_set_pane_title_payload(7, Some("  Fix\tbug\nnow\x07  ")),
+            json!({
+                "v": 1,
+                "id": 1,
+                "cmd": "set-pane-title",
+                "pane": 7,
+                "title": "Fix bug now",
+            })
+        );
+        assert_eq!(
+            build_kukka_set_pane_title_payload(7, Some(" \n\t ")),
+            json!({
+                "v": 1,
+                "id": 1,
+                "cmd": "set-pane-title",
+                "pane": 7,
+                "title": Value::Null,
+            })
+        );
+        assert_eq!(
+            build_kukka_set_pane_title_payload(7, None),
+            json!({
+                "v": 1,
+                "id": 1,
+                "cmd": "set-pane-title",
+                "pane": 7,
+                "title": Value::Null,
+            })
+        );
+    }
+
+    #[test]
+    fn send_kukka_set_pane_title_speaks_kukka_v1_json_lines() {
+        let sock = PathBuf::from(format!(
+            "/tmp/agentleman-kukka-title-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let _ = writeln!(conn, r#"{{"v":1,"id":1,"ok":true,"result":null}}"#);
+            req
+        });
+
+        send_kukka_set_pane_title_to(&sock, 9, Some("Investigate\nUI"), Duration::from_secs(2))
+            .unwrap();
+        let req = srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
+
+        assert_eq!(req["v"], json!(1));
+        assert_eq!(req["cmd"], json!("set-pane-title"));
+        assert_eq!(req["pane"], json!(9));
+        assert_eq!(req["title"], json!("Investigate UI"));
     }
 }
