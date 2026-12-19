@@ -34,7 +34,7 @@ pub fn socket_path() -> PathBuf {
 pub enum IpcRequest {
     Start {
         turn: AgentTurn,
-        kukka_pane: Option<u64>,
+        pytty_pane: Option<u64>,
         pid: Option<u32>,
         keep_alive: bool,
         reply: SyncSender<String>,
@@ -42,7 +42,7 @@ pub enum IpcRequest {
     Stop {
         turn: AgentTurn,
         last_message: Option<String>,
-        kukka_pane: Option<u64>,
+        pytty_pane: Option<u64>,
         outcome: AgentOutcome,
         reply: SyncSender<String>,
     },
@@ -51,7 +51,7 @@ pub enum IpcRequest {
         label: String,
         source: String,
         message: Option<String>,
-        kukka_pane: Option<u64>,
+        pytty_pane: Option<u64>,
         reply: SyncSender<String>,
     },
     Clear {
@@ -166,7 +166,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
     match op {
         "start" => {
             let turn = parse_turn(&val);
-            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
+            let pytty_pane = val.get("pytty_pane").and_then(Value::as_u64);
             let pid = val.get("pid").and_then(Value::as_u64).map(|p| p as u32);
             let keep_alive = val
                 .get("keep_alive")
@@ -176,7 +176,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
             if tx
                 .send(IpcRequest::Start {
                     turn,
-                    kukka_pane,
+                    pytty_pane,
                     pid,
                     keep_alive,
                     reply: reply_tx,
@@ -193,7 +193,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .get("last_message")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
+            let pytty_pane = val.get("pytty_pane").and_then(Value::as_u64);
             let outcome = val
                 .get("outcome")
                 .and_then(Value::as_str)
@@ -204,7 +204,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .send(IpcRequest::Stop {
                     turn,
                     last_message,
-                    kukka_pane,
+                    pytty_pane,
                     outcome,
                     reply: reply_tx,
                 })
@@ -234,7 +234,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let kukka_pane = val.get("kukka_pane").and_then(Value::as_u64);
+            let pytty_pane = val.get("pytty_pane").and_then(Value::as_u64);
 
             if tx
                 .send(IpcRequest::NeedsInput {
@@ -242,7 +242,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     label,
                     source,
                     message,
-                    kukka_pane,
+                    pytty_pane,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -339,7 +339,7 @@ fn send_request_to(path: &Path, payload: &Value, timeout: Duration) -> Result<Va
 
 pub fn send_start(
     turn: &AgentTurn,
-    kukka_pane: Option<u64>,
+    pytty_pane: Option<u64>,
     pid: Option<u32>,
     keep_alive: bool,
     timeout: Duration,
@@ -353,7 +353,7 @@ pub fn send_start(
             "source": turn.source,
             "detail": turn.detail,
             "prompt_id": turn.prompt_id,
-            "kukka_pane": kukka_pane,
+            "pytty_pane": pytty_pane,
             "pid": pid,
             "keep_alive": keep_alive,
         }),
@@ -364,7 +364,7 @@ pub fn send_start(
 pub fn send_stop(
     turn: &AgentTurn,
     last_message: Option<&str>,
-    kukka_pane: Option<u64>,
+    pytty_pane: Option<u64>,
     outcome: AgentOutcome,
     timeout: Duration,
 ) -> Result<Value, String> {
@@ -378,7 +378,7 @@ pub fn send_stop(
             "detail": turn.detail,
             "prompt_id": turn.prompt_id,
             "last_message": last_message,
-            "kukka_pane": kukka_pane,
+            "pytty_pane": pytty_pane,
             "outcome": outcome.as_str(),
         }),
         timeout,
@@ -390,7 +390,7 @@ pub fn send_needs_input(
     label: &str,
     source: &str,
     message: Option<&str>,
-    kukka_pane: Option<u64>,
+    pytty_pane: Option<u64>,
     timeout: Duration,
 ) -> Result<Value, String> {
     send_request_to(
@@ -401,7 +401,7 @@ pub fn send_needs_input(
             "label": label,
             "source": source,
             "message": message,
-            "kukka_pane": kukka_pane,
+            "pytty_pane": pytty_pane,
         }),
         timeout,
     )
@@ -442,14 +442,14 @@ impl ManualHoldGuard {
     }
 }
 
-/// Returns `(candidates, authoritative)` for Kukka's scripting IPC socket.
+/// Returns `(candidates, authoritative)` for PyTTY's scripting IPC socket.
 ///
-/// Inside Flatpak, Kukka sets `KUKKA_SOCKET=$XDG_RUNTIME_DIR/kukka/ipc.sock` (the path inside
+/// Inside Flatpak, PyTTY sets `PYTTY_SOCKET=$XDG_RUNTIME_DIR/pytty/ipc.sock` (the path inside
 /// the sandbox), whereas host processes reach the same socket at
-/// `$XDG_RUNTIME_DIR/.flatpak/dev.kukka.Kukka/xdg-run/kukka/ipc.sock`. When the explicit
+/// `$XDG_RUNTIME_DIR/.flatpak/com.perkelelabs.PyTTY/xdg-run/pytty/ipc.sock`. When the explicit
 /// socket equals the default native path, both Flatpak (preferred) and native candidates are
-/// returned so host hooks find Flatpak Kukka cleanly even if another native Kukka is running.
-pub fn kukka_candidate_sockets(
+/// returned so host hooks find Flatpak PyTTY cleanly even if another native PyTTY is running.
+pub fn pytty_candidate_sockets(
     override_path: Option<&Path>,
     env_socket: Option<&str>,
     runtime_dir: Option<&str>,
@@ -457,13 +457,13 @@ pub fn kukka_candidate_sockets(
     home: Option<&str>,
 ) -> (Vec<PathBuf>, bool) {
     let runtime = runtime_dir.map(str::trim).filter(|s| !s.is_empty());
-    let default_native = runtime.map(|rt| PathBuf::from(rt).join("kukka").join("ipc.sock"));
+    let default_native = runtime.map(|rt| PathBuf::from(rt).join("pytty").join("ipc.sock"));
     let flatpak_sock = runtime.map(|rt| {
         PathBuf::from(rt)
             .join(".flatpak")
-            .join("dev.kukka.Kukka")
+            .join("com.perkelelabs.PyTTY")
             .join("xdg-run")
-            .join("kukka")
+            .join("pytty")
             .join("ipc.sock")
     });
 
@@ -498,13 +498,13 @@ pub fn kukka_candidate_sockets(
         push_unique(p);
     }
     if let Some(st) = state_home.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(PathBuf::from(st).join("kukka").join("ipc.sock"));
+        push_unique(PathBuf::from(st).join("pytty").join("ipc.sock"));
     } else if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
         push_unique(
             PathBuf::from(h)
                 .join(".local")
                 .join("state")
-                .join("kukka")
+                .join("pytty")
                 .join("ipc.sock"),
         );
     }
@@ -539,7 +539,7 @@ fn pid_ancestors(_start_pid: u32) -> Vec<u32> {
     Vec::new()
 }
 
-fn kukka_socket_owns_pane(
+fn pytty_socket_owns_pane(
     path: &Path,
     pane: u64,
     ancestors: &[u32],
@@ -582,17 +582,17 @@ fn kukka_socket_owns_pane(
     Some(false)
 }
 
-fn resolve_kukka_socket(
+fn resolve_pytty_socket(
     socket_override: Option<&Path>,
     pane: u64,
     pid: Option<u32>,
     timeout: Duration,
 ) -> Result<PathBuf, String> {
-    let env_socket = env::var("KUKKA_SOCKET").ok();
+    let env_socket = env::var("PYTTY_SOCKET").ok();
     let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
     let state_home = env::var("XDG_STATE_HOME").ok();
     let home = env::var("HOME").ok();
-    let (candidates, authoritative) = kukka_candidate_sockets(
+    let (candidates, authoritative) = pytty_candidate_sockets(
         socket_override,
         env_socket.as_deref(),
         runtime_dir.as_deref(),
@@ -600,7 +600,7 @@ fn resolve_kukka_socket(
         home.as_deref(),
     );
     if candidates.is_empty() {
-        return Err("no kukka socket path".to_string());
+        return Err("no pytty socket path".to_string());
     }
     if authoritative {
         return Ok(candidates.into_iter().next().unwrap());
@@ -608,18 +608,18 @@ fn resolve_kukka_socket(
 
     let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
     if existing.is_empty() {
-        return Err("no live kukka socket found".to_string());
+        return Err("no live pytty socket found".to_string());
     }
     if existing.len() == 1 {
         return Ok(existing.into_iter().next().unwrap());
     }
 
-    // Multiple Kukka instances exist (e.g. Flatpak + native): match the instance whose pane
+    // Multiple PyTTY instances exist (e.g. Flatpak + native): match the instance whose pane
     // PID is an ancestor of `pid` (so colliding pane IDs never hit the wrong instance).
     let ancestors = pid.map(pid_ancestors).unwrap_or_default();
     let mut fallback: Option<PathBuf> = None;
     for path in existing {
-        match kukka_socket_owns_pane(&path, pane, &ancestors, timeout) {
+        match pytty_socket_owns_pane(&path, pane, &ancestors, timeout) {
             Some(true) => return Ok(path),
             Some(false) => {}
             None => continue,
@@ -628,28 +628,28 @@ fn resolve_kukka_socket(
             fallback = Some(path);
         }
     }
-    fallback.ok_or_else(|| format!("pane {pane} not found on any live kukka socket"))
+    fallback.ok_or_else(|| format!("pane {pane} not found on any live pytty socket"))
 }
 
-fn send_kukka_ipc_request(path: &Path, payload: Value, timeout: Duration) -> Result<(), String> {
+fn send_pytty_ipc_request(path: &Path, payload: Value, timeout: Duration) -> Result<(), String> {
     let mut stream = UnixStream::connect(path)
-        .map_err(|e| format!("failed to connect to kukka socket {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to connect to pytty socket {}: {e}", path.display()))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
     let line = format!("{payload}\n");
     stream
         .write_all(line.as_bytes())
-        .map_err(|e| format!("failed to write kukka ipc request: {e}"))?;
+        .map_err(|e| format!("failed to write pytty ipc request: {e}"))?;
     let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
     reader
         .read_line(&mut resp)
-        .map_err(|e| format!("failed to read kukka ipc reply: {e}"))?;
+        .map_err(|e| format!("failed to read pytty ipc reply: {e}"))?;
     let parsed: Value = serde_json::from_str(resp.trim())
-        .map_err(|e| format!("invalid kukka ipc reply '{}': {e}", resp.trim()))?;
+        .map_err(|e| format!("invalid pytty ipc reply '{}': {e}", resp.trim()))?;
     if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(())
     } else {
@@ -657,12 +657,12 @@ fn send_kukka_ipc_request(path: &Path, payload: Value, timeout: Duration) -> Res
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("unknown error");
-        Err(format!("kukka ipc error: {err}"))
+        Err(format!("pytty ipc error: {err}"))
     }
 }
 
-/// Sanitizes a title string for Kukka's `set-pane-title` IPC (single line, no control chars).
-pub fn sanitize_kukka_pane_title(raw: &str) -> Option<String> {
+/// Sanitizes a title string for PyTTY's `set-pane-title` IPC (single line, no control chars).
+pub fn sanitize_pytty_pane_title(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter_map(|c| match c {
@@ -675,8 +675,8 @@ pub fn sanitize_kukka_pane_title(raw: &str) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
-fn build_kukka_set_pane_title_payload(pane: u64, title: Option<&str>) -> Value {
-    let cleaned = title.and_then(sanitize_kukka_pane_title);
+fn build_pytty_set_pane_title_payload(pane: u64, title: Option<&str>) -> Value {
+    let cleaned = title.and_then(sanitize_pytty_pane_title);
     json!({
         "v": 1,
         "id": 1,
@@ -686,35 +686,35 @@ fn build_kukka_set_pane_title_payload(pane: u64, title: Option<&str>) -> Value {
     })
 }
 
-/// Sends Kukka's `set-pane-title` IPC request so a pane's dynamic reported title follows the
+/// Sends PyTTY's `set-pane-title` IPC request so a pane's dynamic reported title follows the
 /// active agent session name without overwriting user-set tab titles.
-pub fn send_kukka_set_pane_title(
+pub fn send_pytty_set_pane_title(
     socket_override: Option<&Path>,
     pane: u64,
     pid: Option<u32>,
     title: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let path = resolve_kukka_socket(socket_override, pane, pid, timeout)?;
-    send_kukka_set_pane_title_to(&path, pane, title, timeout)
+    let path = resolve_pytty_socket(socket_override, pane, pid, timeout)?;
+    send_pytty_set_pane_title_to(&path, pane, title, timeout)
 }
 
-fn send_kukka_set_pane_title_to(
+fn send_pytty_set_pane_title_to(
     path: &Path,
     pane: u64,
     title: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    send_kukka_ipc_request(
+    send_pytty_ipc_request(
         path,
-        build_kukka_set_pane_title_payload(pane, title),
+        build_pytty_set_pane_title_payload(pane, title),
         timeout,
     )
 }
 
-/// Sends Kukka's `set-restore-command` IPC request so a pane restarts with the exact
+/// Sends PyTTY's `set-restore-command` IPC request so a pane restarts with the exact
 /// session resume command after a reboot or crash.
-pub fn send_kukka_set_restore_command(
+pub fn send_pytty_set_restore_command(
     socket_override: Option<&Path>,
     pane: u64,
     pid: Option<u32>,
@@ -724,11 +724,11 @@ pub fn send_kukka_set_restore_command(
     if command.is_empty() {
         return Err("empty restore command".to_string());
     }
-    let path = resolve_kukka_socket(socket_override, pane, pid, timeout)?;
-    send_kukka_set_restore_command_to(&path, pane, pid, command, timeout)
+    let path = resolve_pytty_socket(socket_override, pane, pid, timeout)?;
+    send_pytty_set_restore_command_to(&path, pane, pid, command, timeout)
 }
 
-fn send_kukka_set_restore_command_to(
+fn send_pytty_set_restore_command_to(
     path: &Path,
     pane: u64,
     pid: Option<u32>,
@@ -748,7 +748,7 @@ fn send_kukka_set_restore_command_to(
         obj.insert("pid".to_string(), json!(pid));
     }
 
-    send_kukka_ipc_request(path, payload, timeout)
+    send_pytty_ipc_request(path, payload, timeout)
 }
 
 #[cfg(test)]
@@ -784,9 +784,9 @@ mod tests {
     }
 
     #[test]
-    fn kukka_candidate_sockets_prefers_flatpak_when_socket_is_default_native() {
-        let (cands, auth) = kukka_candidate_sockets(
-            Some(Path::new("/run/user/1000/kukka/ipc.sock")),
+    fn pytty_candidate_sockets_prefers_flatpak_when_socket_is_default_native() {
+        let (cands, auth) = pytty_candidate_sockets(
+            Some(Path::new("/run/user/1000/pytty/ipc.sock")),
             None,
             Some("/run/user/1000"),
             None,
@@ -796,27 +796,27 @@ mod tests {
         assert_eq!(
             cands,
             vec![
-                PathBuf::from("/run/user/1000/.flatpak/dev.kukka.Kukka/xdg-run/kukka/ipc.sock"),
-                PathBuf::from("/run/user/1000/kukka/ipc.sock"),
-                PathBuf::from("/home/mpa/.local/state/kukka/ipc.sock"),
+                PathBuf::from("/run/user/1000/.flatpak/com.perkelelabs.PyTTY/xdg-run/pytty/ipc.sock"),
+                PathBuf::from("/run/user/1000/pytty/ipc.sock"),
+                PathBuf::from("/home/mpa/.local/state/pytty/ipc.sock"),
             ]
         );
 
-        let (custom, auth) = kukka_candidate_sockets(
-            Some(Path::new("/tmp/custom-kukka.sock")),
+        let (custom, auth) = pytty_candidate_sockets(
+            Some(Path::new("/tmp/custom-pytty.sock")),
             None,
             Some("/run/user/1000"),
             None,
             Some("/home/mpa"),
         );
         assert!(auth);
-        assert_eq!(custom, vec![PathBuf::from("/tmp/custom-kukka.sock")]);
+        assert_eq!(custom, vec![PathBuf::from("/tmp/custom-pytty.sock")]);
     }
 
     #[test]
-    fn send_kukka_set_restore_command_speaks_kukka_v1_json_lines() {
+    fn send_pytty_set_restore_command_speaks_pytty_v1_json_lines() {
         let sock = PathBuf::from(format!(
-            "/tmp/agentleman-kukka-test-{}.sock",
+            "/tmp/agentleman-pytty-test-{}.sock",
             std::process::id()
         ));
         let _ = fs::remove_file(&sock);
@@ -838,7 +838,7 @@ mod tests {
             "--resume".to_string(),
             "1a701133".to_string(),
         ];
-        send_kukka_set_restore_command_to(&sock, 5, Some(8245), &cmd, Duration::from_secs(2))
+        send_pytty_set_restore_command_to(&sock, 5, Some(8245), &cmd, Duration::from_secs(2))
             .unwrap();
         let req = srv.join().unwrap();
         let _ = fs::remove_file(&sock);
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn set_pane_title_payload_sanitizes_and_clears_on_empty() {
         assert_eq!(
-            build_kukka_set_pane_title_payload(7, Some("  Fix\tbug\nnow\x07  ")),
+            build_pytty_set_pane_title_payload(7, Some("  Fix\tbug\nnow\x07  ")),
             json!({
                 "v": 1,
                 "id": 1,
@@ -863,7 +863,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_kukka_set_pane_title_payload(7, Some(" \n\t ")),
+            build_pytty_set_pane_title_payload(7, Some(" \n\t ")),
             json!({
                 "v": 1,
                 "id": 1,
@@ -873,7 +873,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_kukka_set_pane_title_payload(7, None),
+            build_pytty_set_pane_title_payload(7, None),
             json!({
                 "v": 1,
                 "id": 1,
@@ -885,9 +885,9 @@ mod tests {
     }
 
     #[test]
-    fn send_kukka_set_pane_title_speaks_kukka_v1_json_lines() {
+    fn send_pytty_set_pane_title_speaks_pytty_v1_json_lines() {
         let sock = PathBuf::from(format!(
-            "/tmp/agentleman-kukka-title-test-{}.sock",
+            "/tmp/agentleman-pytty-title-test-{}.sock",
             std::process::id()
         ));
         let _ = fs::remove_file(&sock);
@@ -903,7 +903,7 @@ mod tests {
             req
         });
 
-        send_kukka_set_pane_title_to(&sock, 9, Some("Investigate\nUI"), Duration::from_secs(2))
+        send_pytty_set_pane_title_to(&sock, 9, Some("Investigate\nUI"), Duration::from_secs(2))
             .unwrap();
         let req = srv.join().unwrap();
         let _ = fs::remove_file(&sock);

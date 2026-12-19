@@ -340,7 +340,7 @@ pub fn notify(summary: &str, body: &str, _critical: bool) {
     let _ = Command::new("osascript").args(["-e", &script]).status();
 }
 
-pub fn notify_kukka_pane(
+pub fn notify_pytty_pane(
     _notif_id: &str,
     _pane_id: u64,
     _title: &str,
@@ -349,4 +349,4 @@ pub fn notify_kukka_pane(
     Err("org.gtk.Notifications is Linux-only".to_string())
 }
 
-pub fn dismiss_kukka_notification(_notif_id: &str) {}
+pub fn dismiss_pytty_notification(_notif_id: &str) {}

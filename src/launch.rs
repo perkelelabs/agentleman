@@ -399,7 +399,7 @@ fn default_agy_app_data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".gemini").join("antigravity-cli"))
 }
 
-/// Stable host path to `agentleman` for Kukka restore commands (preferring `$HOME/.local/bin/agentleman`
+/// Stable host path to `agentleman` for PyTTY restore commands (preferring `$HOME/.local/bin/agentleman`
 /// over `current_exe()`, which could be transient or inside a container mount).
 pub fn stable_agentleman_path() -> PathBuf {
     if let Some(home) = env::var_os("HOME").filter(|s| !s.is_empty()) {
@@ -415,10 +415,10 @@ pub fn stable_agentleman_path() -> PathBuf {
 }
 
 /// Pure guard for deciding whether `agentleman launch` should register its wrapped command
-/// on the enclosing Kukka pane before `exec()`.
-pub fn should_register_kukka_restore_before_exec(
+/// on the enclosing PyTTY pane before `exec()`.
+pub fn should_register_pytty_restore_before_exec(
     argv: &[String],
-    kukka_pane: Option<&str>,
+    pytty_pane: Option<&str>,
     nested_delegate: Option<&str>,
     ignore_env: bool,
 ) -> Option<u64> {
@@ -432,33 +432,33 @@ pub fn should_register_kukka_restore_before_exec(
     {
         return None;
     }
-    kukka_pane
+    pytty_pane
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&p| p != 0)
 }
 
-fn register_kukka_restore_before_exec(argv: &[String]) {
-    let kukka_pane = env::var("KUKKA_PANE").ok();
+fn register_pytty_restore_before_exec(argv: &[String]) {
+    let pytty_pane = env::var("PYTTY_PANE").ok();
     let nested = env::var("AGY_NESTED_DELEGATE").ok();
     let ignore_env = parse_env_truthy(env::var("AGENTLEMAN_IGNORE").ok().as_deref())
         || parse_env_truthy(env::var("AGENTLEMAN_DISABLE").ok().as_deref());
-    let Some(pane_id) = should_register_kukka_restore_before_exec(
+    let Some(pane_id) = should_register_pytty_restore_before_exec(
         argv,
-        kukka_pane.as_deref(),
+        pytty_pane.as_deref(),
         nested.as_deref(),
         ignore_env,
     ) else {
         return;
     };
 
-    let kukka_socket = env::var("KUKKA_SOCKET")
+    let pytty_socket = env::var("PYTTY_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let wrapped = wrap_restore_command_with_launcher(&stable_agentleman_path(), argv.to_vec());
-    let _ = crate::ipc::send_kukka_set_restore_command(
-        kukka_socket.as_deref(),
+    let _ = crate::ipc::send_pytty_set_restore_command(
+        pytty_socket.as_deref(),
         pane_id,
         Some(std::process::id()),
         &wrapped,
@@ -488,7 +488,7 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
     }
 
     if is_online_agent {
-        register_kukka_restore_before_exec(&argv);
+        register_pytty_restore_before_exec(&argv);
     }
 
     let program = &argv[0];
@@ -635,9 +635,9 @@ mod tests {
     }
 
     #[test]
-    fn should_register_kukka_restore_before_exec_filters_properly() {
+    fn should_register_pytty_restore_before_exec_filters_properly() {
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agy", "--dangerously-skip-permissions"]),
                 Some("7"),
                 None,
@@ -646,7 +646,7 @@ mod tests {
             Some(7)
         );
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agy", "-p", "hello"]),
                 Some("7"),
                 None,
@@ -655,7 +655,7 @@ mod tests {
             None
         );
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agy", "--dangerously-skip-permissions"]),
                 Some("7"),
                 Some("1"),
@@ -664,7 +664,7 @@ mod tests {
             None
         );
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agy", "--dangerously-skip-permissions"]),
                 None,
                 None,
@@ -673,7 +673,7 @@ mod tests {
             None
         );
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agy", "--dangerously-skip-permissions"]),
                 Some("7"),
                 None,
@@ -695,11 +695,11 @@ mod tests {
         );
         assert_eq!(agent_stagger_name(&proxied_codex), Some("codex"));
         assert_eq!(
-            should_register_kukka_restore_before_exec(&proxied_codex, Some("11"), None, false),
+            should_register_pytty_restore_before_exec(&proxied_codex, Some("11"), None, false),
             Some(11)
         );
         assert_eq!(
-            should_register_kukka_restore_before_exec(
+            should_register_pytty_restore_before_exec(
                 &s(&["agents", "codex", "exec", "hi"]),
                 Some("11"),
                 None,

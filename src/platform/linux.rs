@@ -20,9 +20,9 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::bookkeeping::{
     CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
     classify_agent_cli_process, codex_effective_cwd, is_agents_codex_proxy,
-    is_codex_app_server_args, is_non_interactive_agent_args_for, kukka_restore_owner_pid,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, pytty_restore_owner_pid,
     lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids,
-    select_unique_kukka_pane,
+    select_unique_pytty_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::ipc::IpcRequest;
@@ -2046,17 +2046,17 @@ fn inspect_agents_codex_parent(
     }
     let env_bytes = fs::read(format!("{proc_dir}/environ")).unwrap_or_default();
     let parent_pane =
-        lookup_proc_environ(&env_bytes, "KUKKA_PANE").and_then(|s| s.trim().parse::<u64>().ok());
+        lookup_proc_environ(&env_bytes, "PYTTY_PANE").and_then(|s| s.trim().parse::<u64>().ok());
     if child_pane.is_some() && parent_pane.is_some() && child_pane != parent_pane {
         return None;
     }
-    let parent_socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
+    let parent_socket = lookup_proc_environ(&env_bytes, "PYTTY_SOCKET")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let exe = fs::read_link(format!("{proc_dir}/exe")).ok();
     Some((
-        kukka_restore_owner_pid(child_ppid, Some(pgrp), Some(tpgid)),
+        pytty_restore_owner_pid(child_ppid, Some(pgrp), Some(tpgid)),
         parent_pane.or(child_pane),
         parent_socket,
         stable_agents_path_from(exe),
@@ -2101,9 +2101,9 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                 host.tpgid = Some(tpgid);
                 host.name = Some(agent_name.to_string());
                 host.args = args;
-                host.kukka_pane = lookup_proc_environ(&environ, "KUKKA_PANE")
+                host.pytty_pane = lookup_proc_environ(&environ, "PYTTY_PANE")
                     .and_then(|s| s.trim().parse::<u64>().ok());
-                host.kukka_socket = lookup_proc_environ(&environ, "KUKKA_SOCKET")
+                host.pytty_socket = lookup_proc_environ(&environ, "PYTTY_SOCKET")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
@@ -2128,15 +2128,15 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                 && host.name.as_deref() == Some("codex")
                 && host.agents_proxy.is_none()
                 && let Some((owner_pid, proxy_pane, proxy_socket, agents_path)) =
-                    inspect_agents_codex_parent(pid, host.kukka_pane)
+                    inspect_agents_codex_parent(pid, host.pytty_pane)
             {
                 host.outer_owner_pid = Some(owner_pid);
                 host.agents_proxy = Some(agents_path);
-                if host.kukka_pane.is_none() {
-                    host.kukka_pane = proxy_pane;
+                if host.pytty_pane.is_none() {
+                    host.pytty_pane = proxy_pane;
                 }
-                if host.kukka_socket.is_none() {
-                    host.kukka_socket = proxy_socket;
+                if host.pytty_socket.is_none() {
+                    host.pytty_socket = proxy_socket;
                 }
             }
             saw_non_agent_above_host = true;
@@ -2152,7 +2152,7 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
 }
 
 /// Inspects interactive `codex` TUI processes matching `target_cwd` and returns their
-/// unique Kukka pane, owning PID, argv, socket, and ignore state.
+/// unique PyTTY pane, owning PID, argv, socket, and ignore state.
 pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
     let target_path = Path::new(target_cwd.trim());
     if target_path.as_os_str().is_empty() {
@@ -2221,15 +2221,15 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
             continue;
         }
         let env_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
-        let mut pane = lookup_proc_environ(&env_bytes, "KUKKA_PANE")
+        let mut pane = lookup_proc_environ(&env_bytes, "PYTTY_PANE")
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let mut socket = lookup_proc_environ(&env_bytes, "KUKKA_SOCKET")
+        let mut socket = lookup_proc_environ(&env_bytes, "PYTTY_SOCKET")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let ignored = parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_IGNORE"))
             || parse_env_truthy(lookup_proc_environ(&env_bytes, "AGENTLEMAN_DISABLE"));
-        let mut owner_pid = kukka_restore_owner_pid(pid, Some(pgrp), Some(tpgid));
+        let mut owner_pid = pytty_restore_owner_pid(pid, Some(pgrp), Some(tpgid));
         let mut agents_proxy = None;
         if let Some((outer_owner, resolved_pane, parent_socket, agents_path)) =
             inspect_agents_codex_parent(ppid, pane)
@@ -2253,19 +2253,19 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
 
     let all_ignored = !ignored_flags.is_empty() && ignored_flags.iter().all(|&v| v);
     let pane_candidates: Vec<Option<u64>> = candidates.iter().map(|c| c.pane).collect();
-    let unique_pane = select_unique_kukka_pane(&pane_candidates);
+    let unique_pane = select_unique_pytty_pane(&pane_candidates);
     let matched = unique_pane.and_then(|_| (candidates.len() == 1).then(|| candidates.remove(0)));
     match matched {
         Some(c) => CodexTuiMatch {
-            kukka_pane: unique_pane,
-            kukka_socket: c.socket,
+            pytty_pane: unique_pane,
+            pytty_socket: c.socket,
             owner_pid: Some(c.owner_pid),
             args: c.args,
             all_ignored,
             agents_proxy: c.agents_proxy,
         },
         None => CodexTuiMatch {
-            kukka_pane: unique_pane,
+            pytty_pane: unique_pane,
             all_ignored,
             ..CodexTuiMatch::default()
         },
@@ -2862,10 +2862,10 @@ pub fn notify(summary: &str, body: &str, critical: bool) {
     );
 }
 
-/// Sends a clickable GNOME desktop notification associated with Kukka (`dev.kukka.Kukka`)
+/// Sends a clickable GNOME desktop notification associated with PyTTY (`com.perkelelabs.PyTTY`)
 /// whose default click action activates `app.show-pane(pane_id)` so clicking the banner
-/// raises Kukka and jumps straight to the exact tab and split pane where the agent ran.
-pub fn notify_kukka_pane(
+/// raises PyTTY and jumps straight to the exact tab and split pane where the agent ran.
+pub fn notify_pytty_pane(
     notif_id: &str,
     pane_id: u64,
     title: &str,
@@ -2885,14 +2885,14 @@ pub fn notify_kukka_pane(
             "/org/gtk/Notifications",
             Some("org.gtk.Notifications"),
             "AddNotification",
-            &("dev.kukka.Kukka", notif_id, props),
+            &("com.perkelelabs.PyTTY", notif_id, props),
         )
         .map_err(|e| format!("org.gtk.Notifications AddNotification failed: {e}"))?;
     Ok(())
 }
 
-/// Dismisses a previously posted clickable Kukka notification (e.g. when a new turn starts).
-pub fn dismiss_kukka_notification(notif_id: &str) {
+/// Dismisses a previously posted clickable PyTTY notification (e.g. when a new turn starts).
+pub fn dismiss_pytty_notification(notif_id: &str) {
     let Ok(sconn) = Connection::session() else {
         return;
     };
@@ -2901,6 +2901,6 @@ pub fn dismiss_kukka_notification(notif_id: &str) {
         "/org/gtk/Notifications",
         Some("org.gtk.Notifications"),
         "RemoveNotification",
-        &("dev.kukka.Kukka", notif_id),
+        &("com.perkelelabs.PyTTY", notif_id),
     );
 }

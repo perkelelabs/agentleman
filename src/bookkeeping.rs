@@ -74,7 +74,7 @@ pub struct AgentEntry {
     pub prompt_id: Option<String>,
     /// A prompt that the user queued during the turn (Claude Code).
     pub queued_detail: Option<String>,
-    pub kukka_pane: Option<u64>,
+    pub pytty_pane: Option<u64>,
     pub pid: Option<u32>,
     pub started_at: Duration,
     pub last_seen: Duration,
@@ -88,7 +88,7 @@ pub struct FinishedAgent {
     pub detail: Option<String>,
     pub prompt_id: Option<String>,
     pub queued_detail: Option<String>,
-    pub kukka_pane: Option<u64>,
+    pub pytty_pane: Option<u64>,
     pub duration: Option<Duration>,
     pub outcome: AgentOutcome,
     pub finished_at: Duration,
@@ -126,7 +126,7 @@ pub struct StopEffects {
     pub label: String,
     pub source: String,
     pub detail: Option<String>,
-    pub kukka_pane: Option<u64>,
+    pub pytty_pane: Option<u64>,
     pub remaining_active: usize,
     pub duration: Option<Duration>,
     pub sound: Option<SoundKind>,
@@ -202,7 +202,7 @@ impl Bookkeeper {
         &mut self,
         now: Duration,
         turn: AgentTurn,
-        kukka_pane: Option<u64>,
+        pytty_pane: Option<u64>,
         pid: Option<u32>,
         keep_alive: bool,
         lid_closed: bool,
@@ -240,8 +240,8 @@ impl Bookkeeper {
             if prompt_id.is_some() {
                 entry.prompt_id = prompt_id;
             }
-            if kukka_pane.is_some() {
-                entry.kukka_pane = kukka_pane;
+            if pytty_pane.is_some() {
+                entry.pytty_pane = pytty_pane;
             }
             if pid.is_some() {
                 entry.pid = pid;
@@ -265,7 +265,7 @@ impl Bookkeeper {
                     detail: detail.or(queued),
                     prompt_id,
                     queued_detail: None,
-                    kukka_pane,
+                    pytty_pane,
                     pid,
                     started_at: previous_stop.unwrap_or(now),
                     last_seen: now,
@@ -290,7 +290,7 @@ impl Bookkeeper {
         &mut self,
         now: Duration,
         turn: AgentTurn,
-        kukka_pane: Option<u64>,
+        pytty_pane: Option<u64>,
         outcome: AgentOutcome,
         lid_closed: bool,
     ) -> StopEffects {
@@ -312,7 +312,7 @@ impl Bookkeeper {
                 entry.label,
                 entry.source,
                 detail.or(entry.detail),
-                kukka_pane.or(entry.kukka_pane),
+                pytty_pane.or(entry.pytty_pane),
                 Some(now.saturating_sub(entry.started_at)),
                 entry.queued_detail,
             ),
@@ -323,7 +323,7 @@ impl Bookkeeper {
                     fallback_label,
                     fallback_source,
                     detail.or(queued),
-                    kukka_pane,
+                    pytty_pane,
                     previous_stop.map(|since| now.saturating_sub(since)),
                     None,
                 )
@@ -338,7 +338,7 @@ impl Bookkeeper {
                 detail: resolved_detail.clone(),
                 prompt_id,
                 queued_detail,
-                kukka_pane: resolved_pane,
+                pytty_pane: resolved_pane,
                 duration,
                 outcome,
                 finished_at: now,
@@ -381,7 +381,7 @@ impl Bookkeeper {
             label,
             source,
             detail: resolved_detail,
-            kukka_pane: resolved_pane,
+            pytty_pane: resolved_pane,
             remaining_active,
             duration,
             sound,
@@ -844,10 +844,10 @@ pub struct HookHostProcess {
     pub name: Option<String>,
     /// Full argv of the hosting agent process.
     pub args: Vec<String>,
-    /// `KUKKA_PANE` from the hosting agent process environment, if present.
-    pub kukka_pane: Option<u64>,
-    /// `KUKKA_SOCKET` from the hosting agent process environment, if present.
-    pub kukka_socket: Option<PathBuf>,
+    /// `PYTTY_PANE` from the hosting agent process environment, if present.
+    pub pytty_pane: Option<u64>,
+    /// `PYTTY_SOCKET` from the hosting agent process environment, if present.
+    pub pytty_socket: Option<PathBuf>,
     /// Whether the hosting agent process has a controlling terminal (`tty_nr != 0`).
     pub has_tty: Option<bool>,
     /// Whether another agent CLI process exists higher up in the ancestor chain
@@ -868,11 +868,11 @@ pub struct HookHostProcess {
 /// Matched interactive Codex TUI metadata for a workspace directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexTuiMatch {
-    /// Unique Kukka pane ID when every matching interactive Codex TUI agrees on one pane.
-    pub kukka_pane: Option<u64>,
-    /// `KUKKA_SOCKET` read from the matched Codex TUI process environment, if present.
-    pub kukka_socket: Option<PathBuf>,
-    /// Process / foreground pgrp ID to bind Kukka's restore override to.
+    /// Unique PyTTY pane ID when every matching interactive Codex TUI agrees on one pane.
+    pub pytty_pane: Option<u64>,
+    /// `PYTTY_SOCKET` read from the matched Codex TUI process environment, if present.
+    pub pytty_socket: Option<PathBuf>,
+    /// Process / foreground pgrp ID to bind PyTTY's restore override to.
     pub owner_pid: Option<u32>,
     /// Full argv of the matched interactive Codex TUI process.
     pub args: Vec<String>,
@@ -941,11 +941,11 @@ pub fn parse_proc_stat_ids(stat: &str) -> Option<(u32, u32, i32, i32)> {
     Some((ppid, pgrp, tty_nr, tpgid))
 }
 
-/// Chooses the process ID to pass as `--pid` to Kukka's `set-restore-command`.
+/// Chooses the process ID to pass as `--pid` to PyTTY's `set-restore-command`.
 /// When the process belongs to the controlling terminal's foreground process group,
 /// its `pgrp` matches `tcgetpgrp` (handling both direct launches and shell wrapper scripts);
 /// otherwise falls back to `pid`.
-pub fn kukka_restore_owner_pid(pid: u32, pgrp: Option<u32>, tpgid: Option<i32>) -> u32 {
+pub fn pytty_restore_owner_pid(pid: u32, pgrp: Option<u32>, tpgid: Option<i32>) -> u32 {
     match (pgrp, tpgid) {
         (Some(pg), Some(tpg)) if pg > 0 && tpg > 0 && i64::from(pg) == i64::from(tpg) => pg,
         _ => pid,
@@ -1159,9 +1159,9 @@ pub fn codex_effective_cwd(args: &[String], proc_cwd: Option<&Path>) -> Option<P
     }
 }
 
-/// Picks a Kukka pane ID only when every matching interactive Codex TUI agrees on the same pane
+/// Picks a PyTTY pane ID only when every matching interactive Codex TUI agrees on the same pane
 /// (returning `None` if no TUI matched or if another matching TUI has a different/missing pane).
-pub fn select_unique_kukka_pane(candidates: &[Option<u64>]) -> Option<u64> {
+pub fn select_unique_pytty_pane(candidates: &[Option<u64>]) -> Option<u64> {
     let first = (*candidates.first()?)?;
     if candidates.iter().all(|&p| p == Some(first)) {
         Some(first)
@@ -1398,7 +1398,7 @@ pub fn wrap_restore_command_with_launcher(launcher: &Path, command: Vec<String>)
     out
 }
 
-/// Builds the argv that Kukka should run after a reboot/crash to resume an interactive
+/// Builds the argv that PyTTY should run after a reboot/crash to resume an interactive
 /// `agy`, `claude`, or `codex` session in its pane, preserving user flags while replacing
 /// any prior `--resume` / `resume` target and stripping one-shot initial prompts.
 pub fn build_agent_restore_command(
@@ -2159,7 +2159,7 @@ mod tests {
         assert_eq!(bk.active_agents()[0].started_at, Duration::from_secs(10));
         assert_eq!(bk.active_agents()[0].last_seen, Duration::from_secs(25));
         assert_eq!(bk.active_agents()[0].detail.as_deref(), Some("Fix tests"));
-        assert_eq!(bk.active_agents()[0].kukka_pane, Some(80));
+        assert_eq!(bk.active_agents()[0].pytty_pane, Some(80));
     }
 
     #[test]
@@ -2191,7 +2191,7 @@ mod tests {
             true,
         );
         assert!(eff1.was_tracked);
-        assert_eq!(eff1.kukka_pane, Some(12));
+        assert_eq!(eff1.pytty_pane, Some(12));
         assert_eq!(eff1.remaining_active, 1);
         assert_eq!(eff1.duration, Some(Duration::from_secs(40)));
         assert_eq!(eff1.sound, Some(SoundKind::AgentDone));
@@ -2207,7 +2207,7 @@ mod tests {
             true,
         );
         assert!(eff2.was_tracked);
-        assert_eq!(eff2.kukka_pane, Some(34));
+        assert_eq!(eff2.pytty_pane, Some(34));
         assert_eq!(eff2.remaining_active, 0);
         assert_eq!(eff2.sound, Some(SoundKind::AllAgentsDone));
         assert!(eff2.started_idle_countdown);
@@ -2477,10 +2477,10 @@ mod tests {
     fn stop_notification_title_names_the_agent_and_the_directory() {
         let finished = StopEffects {
             duration: Some(Duration::from_secs(27)),
-            ..stop_effects("kukka", "claude", None)
+            ..stop_effects("pytty", "claude", None)
         };
         let (title, _) = format_stop_notification(&finished, AgentOutcome::Done, None, None);
-        assert_eq!(title, "Claude finished in kukka (00:27)");
+        assert_eq!(title, "Claude finished in pytty (00:27)");
 
         let failed = stop_effects("agentleman", "codex", None);
         let (title, _) = format_stop_notification(&failed, AgentOutcome::Error, None, None);
@@ -2507,7 +2507,7 @@ mod tests {
 
     #[test]
     fn stop_notification_body_shows_the_last_message_of_the_agent() {
-        let stop = stop_effects("kukka", "claude", Some("Fix the failing test"));
+        let stop = stop_effects("pytty", "claude", Some("Fix the failing test"));
         let (_, body) = format_stop_notification(
             &stop,
             AgentOutcome::Done,
@@ -2519,7 +2519,7 @@ mod tests {
 
     #[test]
     fn stop_notification_body_falls_back_to_the_prompt() {
-        let stop = stop_effects("kukka", "claude", Some("Fix the failing test"));
+        let stop = stop_effects("pytty", "claude", Some("Fix the failing test"));
         for last_message in [None, Some(""), Some(" \n ")] {
             let (_, body) = format_stop_notification(&stop, AgentOutcome::Done, last_message, None);
             assert_eq!(
@@ -2556,7 +2556,7 @@ mod tests {
 
     #[test]
     fn stop_notification_body_is_empty_without_message_and_prompt() {
-        let stop = stop_effects("kukka", "claude", None);
+        let stop = stop_effects("pytty", "claude", None);
         let (_, body) = format_stop_notification(&stop, AgentOutcome::Done, None, None);
         assert_eq!(body, "");
     }
@@ -3239,8 +3239,8 @@ mod tests {
         assert!(parse_proc_cmdline(b"").is_empty());
         assert!(parse_proc_cmdline(b"\0\0").is_empty());
 
-        let env = b"PATH=/usr/bin\0AGY_NESTED_DELEGATE=1\0KUKKA_PANE=70\0";
-        assert_eq!(lookup_proc_environ(env, "KUKKA_PANE"), Some("70"));
+        let env = b"PATH=/usr/bin\0AGY_NESTED_DELEGATE=1\0PYTTY_PANE=70\0";
+        assert_eq!(lookup_proc_environ(env, "PYTTY_PANE"), Some("70"));
         assert_eq!(lookup_proc_environ(env, "AGY_NESTED_DELEGATE"), Some("1"));
         assert_eq!(lookup_proc_environ(env, "MISSING"), None);
     }
@@ -3701,12 +3701,12 @@ mod tests {
             codex_effective_cwd(&["codex".into()], Some(Path::new("/home/mpa/Projects/x"))),
             Some(PathBuf::from("/home/mpa/Projects/x"))
         );
-        assert_eq!(select_unique_kukka_pane(&[]), None);
-        assert_eq!(select_unique_kukka_pane(&[None]), None);
-        assert_eq!(select_unique_kukka_pane(&[Some(51)]), Some(51));
-        assert_eq!(select_unique_kukka_pane(&[Some(51), Some(51)]), Some(51));
-        assert_eq!(select_unique_kukka_pane(&[Some(51), None]), None);
-        assert_eq!(select_unique_kukka_pane(&[Some(51), Some(52)]), None);
+        assert_eq!(select_unique_pytty_pane(&[]), None);
+        assert_eq!(select_unique_pytty_pane(&[None]), None);
+        assert_eq!(select_unique_pytty_pane(&[Some(51)]), Some(51));
+        assert_eq!(select_unique_pytty_pane(&[Some(51), Some(51)]), Some(51));
+        assert_eq!(select_unique_pytty_pane(&[Some(51), None]), None);
+        assert_eq!(select_unique_pytty_pane(&[Some(51), Some(52)]), None);
     }
 
     #[test]
@@ -3978,9 +3978,9 @@ mod tests {
     fn parse_proc_stat_ids_and_owner_pid_match_foreground_pgrp() {
         let stat = "101 (agy) S 100 100 50 34816 100 4194304 0";
         assert_eq!(parse_proc_stat_ids(stat), Some((100, 100, 34816, 100)));
-        assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(100)), 100);
-        assert_eq!(kukka_restore_owner_pid(101, Some(100), Some(50)), 101);
-        assert_eq!(kukka_restore_owner_pid(101, None, None), 101);
+        assert_eq!(pytty_restore_owner_pid(101, Some(100), Some(100)), 100);
+        assert_eq!(pytty_restore_owner_pid(101, Some(100), Some(50)), 101);
+        assert_eq!(pytty_restore_owner_pid(101, None, None), 101);
     }
 
     #[test]

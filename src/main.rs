@@ -22,7 +22,7 @@ use bookkeeping::{
     AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
     HookFilterDecision, build_agent_base_command, build_agent_restore_command,
     codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
-    is_codex_app_server_args, is_non_interactive_agent_args_for, kukka_restore_owner_pid,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, pytty_restore_owner_pid,
     merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
     parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
     remove_codex_hooks_json, render_systemd_unit, should_track_hook,
@@ -467,7 +467,7 @@ enum SubCmd {
         command: Vec<String>,
     },
 
-    /// Update Kukka's per-pane restore command immediately for a live interactive agent session
+    /// Update PyTTY's per-pane restore command immediately for a live interactive agent session
     SyncRestore {
         /// Agent source identifier (agy, claude, or codex)
         #[arg(long)]
@@ -481,12 +481,12 @@ enum SubCmd {
         #[arg(long)]
         parent_pid: Option<u32>,
 
-        /// Optional stamp file path to update atomically after Kukka acknowledges
+        /// Optional stamp file path to update atomically after PyTTY acknowledges
         #[arg(long)]
         stamp_file: Option<PathBuf>,
     },
 
-    /// Update Kukka's per-pane reported title immediately for a live interactive agent session
+    /// Update PyTTY's per-pane reported title immediately for a live interactive agent session
     SyncTitle {
         /// Agent source identifier (agy, claude, or codex)
         #[arg(long)]
@@ -500,7 +500,7 @@ enum SubCmd {
         #[arg(long)]
         parent_pid: Option<u32>,
 
-        /// Optional stamp file path to update atomically after Kukka acknowledges
+        /// Optional stamp file path to update atomically after PyTTY acknowledges
         #[arg(long)]
         stamp_file: Option<PathBuf>,
     },
@@ -1602,7 +1602,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             pid,
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
-            let pane = detect_kukka_pane();
+            let pane = detect_pytty_pane();
             match ipc::send_start(
                 &AgentTurn::new(id, lbl, source),
                 pane,
@@ -1633,7 +1633,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
         } => {
             let lbl = label.as_deref().unwrap_or(id.as_str());
             let out = AgentOutcome::from(*outcome);
-            let pane = detect_kukka_pane();
+            let pane = detect_pytty_pane();
             match ipc::send_stop(
                 &AgentTurn::new(id, lbl, source),
                 None,
@@ -1711,8 +1711,8 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
     }
 }
 
-fn detect_kukka_pane() -> Option<u64> {
-    env::var("KUKKA_PANE")
+fn detect_pytty_pane() -> Option<u64> {
+    env::var("PYTTY_PANE")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
@@ -1732,7 +1732,7 @@ fn write_stamp_atomically(stamp_path: &Path, contents: &str) {
 struct SyncHostTarget {
     host_pid: u32,
     pane_id: u64,
-    kukka_socket: Option<PathBuf>,
+    pytty_socket: Option<PathBuf>,
     owner_pid: u32,
     args: Vec<String>,
     agents_proxy: Option<PathBuf>,
@@ -1751,21 +1751,21 @@ fn inspect_sync_host_target(parent_pid: Option<u32>) -> Option<SyncHostTarget> {
         return None;
     }
 
-    let pane_id = detect_kukka_pane().or(host.kukka_pane)?;
-    let kukka_socket = env::var("KUKKA_SOCKET")
+    let pane_id = detect_pytty_pane().or(host.pytty_pane)?;
+    let pytty_socket = env::var("PYTTY_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or(host.kukka_socket);
+        .or(host.pytty_socket);
     let owner_pid = host
         .outer_owner_pid
-        .unwrap_or_else(|| kukka_restore_owner_pid(host_pid, host.pgrp, host.tpgid));
+        .unwrap_or_else(|| pytty_restore_owner_pid(host_pid, host.pgrp, host.tpgid));
 
     Some(SyncHostTarget {
         host_pid,
         pane_id,
-        kukka_socket,
+        pytty_socket,
         owner_pid,
         args: host.args,
         agents_proxy: host.agents_proxy,
@@ -1797,8 +1797,8 @@ fn run_sync_restore(
     }
     let wrapped_cmd =
         wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
-    if ipc::send_kukka_set_restore_command(
-        target.kukka_socket.as_deref(),
+    if ipc::send_pytty_set_restore_command(
+        target.pytty_socket.as_deref(),
         target.pane_id,
         Some(target.owner_pid),
         &wrapped_cmd,
@@ -1818,9 +1818,9 @@ fn run_sync_title(title: &str, parent_pid: Option<u32>, stamp_file: Option<&Path
         return ExitCode::SUCCESS;
     };
 
-    let cleaned = ipc::sanitize_kukka_pane_title(title);
-    if ipc::send_kukka_set_pane_title(
-        target.kukka_socket.as_deref(),
+    let cleaned = ipc::sanitize_pytty_pane_title(title);
+    if ipc::send_pytty_set_pane_title(
+        target.pytty_socket.as_deref(),
         target.pane_id,
         Some(target.owner_pid),
         cleaned.as_deref(),
@@ -1879,19 +1879,19 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         .then(|| extract_hook_cwd(&raw).map(|cwd| platform::inspect_codex_tui_for_cwd(&cwd)))
         .flatten();
     let pane = if is_codex_app_server {
-        codex_tui.as_ref().and_then(|t| t.kukka_pane)
+        codex_tui.as_ref().and_then(|t| t.pytty_pane)
     } else {
-        detect_kukka_pane().or(hook_ctx.host.kukka_pane)
+        detect_pytty_pane().or(hook_ctx.host.pytty_pane)
     };
-    let kukka_socket = if is_codex_app_server {
-        codex_tui.as_ref().and_then(|t| t.kukka_socket.clone())
+    let pytty_socket = if is_codex_app_server {
+        codex_tui.as_ref().and_then(|t| t.pytty_socket.clone())
     } else {
-        env::var("KUKKA_SOCKET")
+        env::var("PYTTY_SOCKET")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| hook_ctx.host.kukka_socket.clone())
+            .or_else(|| hook_ctx.host.pytty_socket.clone())
     };
     let host_pid = hook_ctx.host.pid;
     let restore_owner_pid = if is_codex_app_server {
@@ -1901,7 +1901,7 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
             hook_ctx
                 .host
                 .pid
-                .map(|pid| kukka_restore_owner_pid(pid, hook_ctx.host.pgrp, hook_ctx.host.tpgid))
+                .map(|pid| pytty_restore_owner_pid(pid, hook_ctx.host.pgrp, hook_ctx.host.tpgid))
         })
     };
     let restore_host_args: &[String] = if is_codex_app_server {
@@ -1938,15 +1938,15 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         }
         let wrapped_cmd =
             wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
-        if let Err(err) = ipc::send_kukka_set_restore_command(
-            kukka_socket.as_deref(),
+        if let Err(err) = ipc::send_pytty_set_restore_command(
+            pytty_socket.as_deref(),
             pane_id,
             restore_owner_pid,
             &wrapped_cmd,
             Duration::from_millis(150),
         ) && parse_env_truthy(env::var("AGENTLEMAN_DEBUG").ok().as_deref())
         {
-            eprintln!("[agentleman-hook] kukka set-restore-command skipped: {err}");
+            eprintln!("[agentleman-hook] pytty set-restore-command skipped: {err}");
         }
     }
 
@@ -2552,9 +2552,9 @@ mod tests {
         }
 
         assert_eq!(
-            ipc::sanitize_kukka_pane_title("  Hello\tworld\n\x07 ").as_deref(),
+            ipc::sanitize_pytty_pane_title("  Hello\tworld\n\x07 ").as_deref(),
             Some("Hello world")
         );
-        assert_eq!(ipc::sanitize_kukka_pane_title(" \n\t "), None);
+        assert_eq!(ipc::sanitize_pytty_pane_title(" \n\t "), None);
     }
 }

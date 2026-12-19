@@ -195,7 +195,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                     match req {
                         IpcRequest::Start {
                             turn,
-                            kukka_pane,
+                            pytty_pane,
                             pid,
                             keep_alive,
                             reply,
@@ -205,7 +205,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             } = turn.clone();
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper
-                                .on_start(now, turn, kukka_pane, pid, keep_alive, lid_closed);
+                                .on_start(now, turn, pytty_pane, pid, keep_alive, lid_closed);
                             let _ = reply.send(
                                 json!({
                                     "ok": true,
@@ -231,7 +231,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 // clear, because a background subagent can still wait for input.
                                 let nid = notification_id(&id);
                                 thread::spawn(move || {
-                                    platform::dismiss_kukka_notification(&nid);
+                                    platform::dismiss_pytty_notification(&nid);
                                 });
                             }
                             if eff.canceled_idle_countdown {
@@ -254,14 +254,14 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                         IpcRequest::Stop {
                             turn,
                             last_message,
-                            kukka_pane,
+                            pytty_pane,
                             outcome,
                             reply,
                         } => {
                             let id = turn.id.clone();
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff =
-                                bookkeeper.on_stop(now, turn, kukka_pane, outcome, lid_closed);
+                                bookkeeper.on_stop(now, turn, pytty_pane, outcome, lid_closed);
                             let _ = reply.send(
                                 json!({
                                     "ok": true,
@@ -306,7 +306,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 );
                                 spawn_notification(
                                     notification_id(&id),
-                                    eff.kukka_pane,
+                                    eff.pytty_pane,
                                     title,
                                     body,
                                 );
@@ -336,7 +336,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             label,
                             source,
                             message,
-                            kukka_pane,
+                            pytty_pane,
                             reply,
                         } => {
                             let _ = reply.send(json!({"ok": true}).to_string());
@@ -354,7 +354,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &source,
                                 message.as_deref(),
                             );
-                            spawn_notification(notification_id(&id), kukka_pane, title, body);
+                            spawn_notification(notification_id(&id), pytty_pane, title, body);
                         }
                         IpcRequest::Clear { reply } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
@@ -384,7 +384,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "label": a.label,
                                         "source": a.source,
                                         "detail": a.detail,
-                                        "kukka_pane": a.kukka_pane,
+                                        "pytty_pane": a.pytty_pane,
                                         "pid": a.pid,
                                         "elapsed_secs": now.saturating_sub(a.started_at).as_secs(),
                                         "last_seen_ago_secs": now.saturating_sub(a.last_seen).as_secs(),
@@ -400,7 +400,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                         "label": f.label,
                                         "source": f.source,
                                         "detail": f.detail,
-                                        "kukka_pane": f.kukka_pane,
+                                        "pytty_pane": f.pytty_pane,
                                         "outcome": f.outcome.as_str(),
                                         "duration_secs": f.duration.map(|d| d.as_secs()),
                                         "ago_secs": now.saturating_sub(f.finished_at).as_secs(),
@@ -473,7 +473,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             if tui.all_ignored {
                                 continue;
                             }
-                            if let Some(pane_id) = tui.kukka_pane
+                            if let Some(pane_id) = tui.pytty_pane
                                 && let Some(owner_pid) = tui.owner_pid
                                 && let Some(mut restore_cmd) =
                                     build_agent_restore_command(&source, &id, &tui.args)
@@ -486,9 +486,9 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     &crate::launch::stable_agentleman_path(),
                                     restore_cmd,
                                 );
-                                let sock = tui.kukka_socket.clone();
+                                let sock = tui.pytty_socket.clone();
                                 thread::spawn(move || {
-                                    let _ = crate::ipc::send_kukka_set_restore_command(
+                                    let _ = crate::ipc::send_pytty_set_restore_command(
                                         sock.as_deref(),
                                         pane_id,
                                         Some(owner_pid),
@@ -497,7 +497,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     );
                                 });
                             }
-                            let pane = tui.kukka_pane;
+                            let pane = tui.pytty_pane;
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
                             let eff = bookkeeper.on_start(
                                 now,
@@ -514,7 +514,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 );
                                 let nid = notification_id(&id);
                                 thread::spawn(move || {
-                                    platform::dismiss_kukka_notification(&nid);
+                                    platform::dismiss_pytty_notification(&nid);
                                 });
                             }
                             if eff.canceled_idle_countdown {
@@ -582,7 +582,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                     format_stop_notification(&eff, outcome, None, suspend_secs);
                                 spawn_notification(
                                     notification_id(&id),
-                                    eff.kukka_pane,
+                                    eff.pytty_pane,
                                     title,
                                     body,
                                 );
@@ -838,12 +838,12 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Shows the notification on the Kukka pane of the agent, so that a newer notification with
+/// Shows the notification on the PyTTY pane of the agent, so that a newer notification with
 /// the same ID replaces it, or else as a plain desktop notification.
 fn spawn_notification(nid: String, pane: Option<u64>, title: String, body: String) {
     thread::spawn(move || {
         if let Some(pane_id) = pane
-            && platform::notify_kukka_pane(&nid, pane_id, &title, &body).is_ok()
+            && platform::notify_pytty_pane(&nid, pane_id, &title, &body).is_ok()
         {
             return;
         }
