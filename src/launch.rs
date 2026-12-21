@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bookkeeping::{
     is_codex_app_server_args, is_non_interactive_agent_args_for, parse_env_truthy,
-    strip_agentleman_launch_prefix, unwrap_agents_codex_args, wrap_restore_command_with_launcher,
+    strip_agentleman_launch_prefix, unwrap_agents_codex_args, unwrap_tokenhub_run_args,
+    wrap_restore_command_with_launcher,
 };
 
 const BURST_WINDOW_MS: u64 = 15_000;
@@ -64,8 +65,11 @@ pub fn auth_probe_target(program: &str) -> Option<(&'static str, u16)> {
 }
 
 /// Resolves the network auth probe target for an `agentleman launch -- <argv...>` command,
-/// including `agents codex ...` proxy invocations.
+/// including `agents codex ...` and `tokenhub run <provider> ...` wrapper invocations.
 pub fn auth_probe_target_for_argv(argv: &[String]) -> Option<(&'static str, u16)> {
+    if let Some((provider, _)) = unwrap_tokenhub_run_args(argv) {
+        return auth_probe_target(provider);
+    }
     if unwrap_agents_codex_args(argv).is_some() {
         return Some(("auth.openai.com", 443));
     }
@@ -74,6 +78,9 @@ pub fn auth_probe_target_for_argv(argv: &[String]) -> Option<(&'static str, u16)
 
 /// Returns the stagger bucket name for `agentleman launch -- <argv...>`.
 pub fn agent_stagger_name(argv: &[String]) -> Option<&str> {
+    if let Some((provider, _)) = unwrap_tokenhub_run_args(argv) {
+        return Some(provider);
+    }
     if unwrap_agents_codex_args(argv).is_some() {
         return Some("codex");
     }
@@ -127,8 +134,15 @@ pub fn sanitize_agy_resume_args(argv: Vec<String>, app_data_dir: &Path) -> Vec<S
     if argv.is_empty() {
         return argv;
     }
-    let is_agy = Path::new(&argv[0]).file_name().and_then(|s| s.to_str()) == Some("agy");
-    if !is_agy || argv.iter().any(|a| a == "--remote-agent") {
+    let (prefix_len, target_args): (usize, &[String]) =
+        if let Some(("agy", inner)) = unwrap_tokenhub_run_args(&argv) {
+            (argv.len() - inner.len(), inner)
+        } else if Path::new(&argv[0]).file_name().and_then(|s| s.to_str()) == Some("agy") {
+            (1, &argv[1..])
+        } else {
+            return argv;
+        };
+    if target_args.iter().any(|a| a == "--remote-agent") {
         return argv;
     }
 
@@ -156,11 +170,11 @@ pub fn sanitize_agy_resume_args(argv: Vec<String>, app_data_dir: &Path) -> Vec<S
     };
 
     let mut out = Vec::with_capacity(argv.len());
-    out.push(argv[0].clone());
-    let mut i = 1;
+    out.extend(argv[..prefix_len].iter().cloned());
+    let mut i = 0;
     let mut after_double_dash = false;
-    while i < argv.len() {
-        let arg = &argv[i];
+    while i < target_args.len() {
+        let arg = &target_args[i];
         if after_double_dash {
             out.push(arg.clone());
             i += 1;
@@ -173,7 +187,7 @@ pub fn sanitize_agy_resume_args(argv: Vec<String>, app_data_dir: &Path) -> Vec<S
             continue;
         }
         if matches!(arg.as_str(), "-r" | "--resume" | "--conversation") {
-            if let Some(id) = argv.get(i + 1).filter(|next| !next.starts_with('-')) {
+            if let Some(id) = target_args.get(i + 1).filter(|next| !next.starts_with('-')) {
                 if conv_exists(id) {
                     out.push(arg.clone());
                     out.push(id.clone());
@@ -426,9 +440,24 @@ pub fn should_register_pytty_restore_before_exec(
         return None;
     }
     auth_probe_target_for_argv(argv)?;
-    let effective_args = unwrap_agents_codex_args(argv).map_or(argv, |(_, inner)| inner);
-    if is_non_interactive_agent_args_for(None, effective_args)
-        || is_codex_app_server_args(effective_args)
+    let (provider_hint, effective_owned): (Option<&str>, Vec<String>) =
+        if let Some((provider, inner)) = unwrap_tokenhub_run_args(argv) {
+            let mut normalized = Vec::with_capacity(inner.len() + 1);
+            if inner
+                .first()
+                .is_none_or(|a| Path::new(a).file_name().and_then(|s| s.to_str()) != Some(provider))
+            {
+                normalized.push(provider.to_string());
+            }
+            normalized.extend(inner.iter().cloned());
+            (Some(provider), normalized)
+        } else if let Some((_, inner)) = unwrap_agents_codex_args(argv) {
+            (Some("codex"), inner.to_vec())
+        } else {
+            (None, argv.to_vec())
+        };
+    if is_non_interactive_agent_args_for(provider_hint, &effective_owned)
+        || is_codex_app_server_args(&effective_owned)
     {
         return None;
     }
@@ -707,5 +736,117 @@ mod tests {
             ),
             None
         );
+
+        let hub_agy = s(&[
+            "/home/mpa/.local/bin/tokenhub",
+            "run",
+            "agy",
+            "--",
+            "--dangerously-skip-permissions",
+        ]);
+        assert_eq!(
+            auth_probe_target_for_argv(&hub_agy),
+            Some(("oauth2.googleapis.com", 443))
+        );
+        assert_eq!(agent_stagger_name(&hub_agy), Some("agy"));
+        assert_eq!(
+            should_register_pytty_restore_before_exec(&hub_agy, Some("9"), None, false),
+            Some(9)
+        );
+        assert_eq!(
+            should_register_pytty_restore_before_exec(
+                &s(&["tokenhub", "run", "agy", "--", "-p", "hi"]),
+                Some("9"),
+                None,
+                false,
+            ),
+            None
+        );
+
+        let hub_codex = s(&[
+            "/home/mpa/.local/bin/tokenhub",
+            "run",
+            "codex",
+            "--bin",
+            "/home/mpa/.local/bin/agents",
+            "--",
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ]);
+        assert_eq!(
+            auth_probe_target_for_argv(&hub_codex),
+            Some(("auth.openai.com", 443))
+        );
+        assert_eq!(agent_stagger_name(&hub_codex), Some("codex"));
+        assert_eq!(
+            should_register_pytty_restore_before_exec(&hub_codex, Some("12"), None, false),
+            Some(12)
+        );
+        assert_eq!(
+            should_register_pytty_restore_before_exec(
+                &s(&["tokenhub", "run", "codex", "--", "codex", "exec", "hi"]),
+                Some("12"),
+                None,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitize_agy_resume_args_handles_tokenhub_wrapper() {
+        let tmp = env::temp_dir().join(format!(
+            "agentleman-launch-hub-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("conversations")).unwrap();
+        fs::write(tmp.join("conversations").join("existing-id.db"), b"").unwrap();
+
+        assert_eq!(
+            sanitize_agy_resume_args(
+                s(&[
+                    "/home/mpa/.local/bin/tokenhub",
+                    "run",
+                    "agy",
+                    "--",
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    "missing-id",
+                ]),
+                &tmp
+            ),
+            s(&[
+                "/home/mpa/.local/bin/tokenhub",
+                "run",
+                "agy",
+                "--",
+                "--dangerously-skip-permissions",
+            ])
+        );
+        assert_eq!(
+            sanitize_agy_resume_args(
+                s(&[
+                    "/home/mpa/.local/bin/tokenhub",
+                    "run",
+                    "agy",
+                    "--",
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    "existing-id",
+                ]),
+                &tmp
+            ),
+            s(&[
+                "/home/mpa/.local/bin/tokenhub",
+                "run",
+                "agy",
+                "--",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "existing-id",
+            ])
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

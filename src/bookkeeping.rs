@@ -1350,6 +1350,46 @@ pub fn unwrap_agents_codex_args(args: &[String]) -> Option<(&str, &[String])> {
     }
 }
 
+/// Extracts `(provider, inner_args)` from `[<*tokenhub>, "run", <provider>, <opts...>, "--", <inner...>]`
+/// (or without `--`, trailing non-option args) when `<provider>` is `agy`, `claude`, or `codex`.
+pub fn unwrap_tokenhub_run_args(args: &[String]) -> Option<(&str, &[String])> {
+    if args.len() < 3
+        || path_basename(&args[0]) != Some("tokenhub")
+        || args[1] != "run"
+    {
+        return None;
+    }
+    let provider = args[2].as_str();
+    if !matches!(provider, "agy" | "claude" | "codex") {
+        return None;
+    }
+    let mut i = 3;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return Some((provider, &args[i + 1..]));
+        }
+        if matches!(arg, "-a" | "--account" | "--only" | "--bin") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-a=")
+            || arg.starts_with("--account=")
+            || arg.starts_with("--only=")
+            || arg.starts_with("--bin=")
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((provider, &args[i..]));
+    }
+    Some((provider, &[]))
+}
+
 /// Idempotently wraps a `codex` restore command with `[<agents_path>, "codex", ...]`.
 pub fn wrap_codex_restore_with_agents(agents_path: &Path, command: Vec<String>) -> Vec<String> {
     let stripped = strip_agentleman_launch_prefix(&command);
@@ -1383,6 +1423,7 @@ pub fn wrap_restore_command_with_launcher(launcher: &Path, command: Vec<String>)
     };
     if !matches!(path_basename(first), Some("agy" | "claude" | "codex"))
         && unwrap_agents_codex_args(stripped).is_none()
+        && unwrap_tokenhub_run_args(stripped).is_none()
     {
         return command;
     }
@@ -4026,6 +4067,44 @@ mod tests {
                 "--resume",
                 "new-id",
             ]))
+        );
+
+        let hub_agy = s(&[
+            "/home/mpa/.local/bin/tokenhub",
+            "run",
+            "agy",
+            "--",
+            "--dangerously-skip-permissions",
+        ]);
+        assert_eq!(
+            unwrap_tokenhub_run_args(&hub_agy),
+            Some(("agy", &hub_agy[4..]))
+        );
+        let wrapped_hub = wrap_restore_command_with_launcher(launcher, hub_agy.clone());
+        assert_eq!(wrapped_hub[0], "/home/mpa/.local/bin/agentleman");
+        assert_eq!(&wrapped_hub[3..], hub_agy.as_slice());
+
+        let hub_codex = s(&[
+            "/home/mpa/.local/bin/tokenhub",
+            "run",
+            "codex",
+            "--bin",
+            "/home/mpa/.local/bin/agents",
+            "--",
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ]);
+        assert_eq!(
+            unwrap_tokenhub_run_args(&hub_codex),
+            Some(("codex", &hub_codex[6..]))
+        );
+        assert_eq!(
+            wrap_restore_command_with_launcher(launcher, hub_codex.clone())[3..],
+            hub_codex[..]
+        );
+        assert_eq!(
+            unwrap_tokenhub_run_args(&s(&["tokenhub", "run", "unknown", "--", "foo"])),
+            None
         );
 
         // build_agent_base_command strips --resume for /new sessions
