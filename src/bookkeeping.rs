@@ -98,6 +98,8 @@ pub struct FinishedAgent {
 pub struct BookkeeperConfig {
     pub idle_grace: Duration,
     pub agent_ttl: Duration,
+    /// Longest time that background commands keep the laptop awake after a turn (0 = never).
+    pub background_ttl: Duration,
     pub auto_suspend_when_idle: bool,
     pub max_recent: usize,
 }
@@ -107,6 +109,7 @@ impl Default for BookkeeperConfig {
         Self {
             idle_grace: Duration::from_secs(30),
             agent_ttl: Duration::from_secs(3600),
+            background_ttl: Duration::from_secs(7200),
             auto_suspend_when_idle: true,
             max_recent: 20,
         }
@@ -134,9 +137,18 @@ pub struct StopEffects {
     pub should_release_guard_now: bool,
 }
 
+/// A session whose turn finished while its background commands still run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackgroundHold {
+    pid: Option<u32>,
+    since: Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickEffects {
     pub pruned: Vec<AgentEntry>,
+    /// Sessions whose background commands no longer keep the laptop awake.
+    pub expired_background: Vec<String>,
     pub suspend_idle: bool,
     pub started_idle_countdown: bool,
     pub should_release_guard_now: bool,
@@ -147,6 +159,7 @@ pub struct TickEffects {
 pub struct Bookkeeper {
     config: BookkeeperConfig,
     active: BTreeMap<String, AgentEntry>,
+    background: BTreeMap<String, BackgroundHold>,
     recent: VecDeque<FinishedAgent>,
     peak_active_since_idle: usize,
     idle_since: Option<Duration>,
@@ -158,6 +171,7 @@ impl Bookkeeper {
         Self {
             config,
             active: BTreeMap::new(),
+            background: BTreeMap::new(),
             recent: VecDeque::new(),
             peak_active_since_idle: 0,
             idle_since: None,
@@ -175,6 +189,15 @@ impl Bookkeeper {
 
     pub fn active_count(&self) -> usize {
         self.active.len()
+    }
+
+    /// Finished sessions that keep the laptop awake for their background commands.
+    pub fn background_ids(&self) -> Vec<&str> {
+        self.background.keys().map(String::as_str).collect()
+    }
+
+    fn has_work(&self) -> bool {
+        !self.active.is_empty() || !self.background.is_empty()
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -195,7 +218,7 @@ impl Bookkeeper {
         if manual_holders > 0 || self.safety_tripped {
             return false;
         }
-        !self.active.is_empty() || (lid_closed && self.idle_since.is_some())
+        self.has_work() || (lid_closed && self.idle_since.is_some())
     }
 
     pub fn on_start(
@@ -215,6 +238,7 @@ impl Bookkeeper {
             prompt_id,
         } = turn;
         let canceled_idle_countdown = self.idle_since.take().is_some();
+        self.background.remove(&id);
         if !lid_closed {
             self.safety_tripped = false;
         }
@@ -294,6 +318,20 @@ impl Bookkeeper {
         outcome: AgentOutcome,
         lid_closed: bool,
     ) -> StopEffects {
+        self.on_stop_with_background(now, turn, pytty_pane, outcome, false, lid_closed)
+    }
+
+    /// Stops a turn. With `background_work` the turn is finished for the user, but the session
+    /// keeps the laptop awake until its next turn, its exit, or `background_ttl`.
+    pub fn on_stop_with_background(
+        &mut self,
+        now: Duration,
+        turn: AgentTurn,
+        pytty_pane: Option<u64>,
+        outcome: AgentOutcome,
+        background_work: bool,
+        lid_closed: bool,
+    ) -> StopEffects {
         // The label and source of the turn are used only when the session has no entry.
         let AgentTurn {
             id,
@@ -305,6 +343,16 @@ impl Bookkeeper {
         let removed = self.active.remove(&id);
         let was_tracked = removed.is_some();
         let remaining_active = self.active.len();
+        let previous_hold = self.background.remove(&id);
+        let was_holding = was_tracked || previous_hold.is_some();
+        if background_work && !self.config.background_ttl.is_zero() {
+            let pid = removed
+                .as_ref()
+                .and_then(|entry| entry.pid)
+                .or(previous_hold.and_then(|hold| hold.pid));
+            self.background
+                .insert(id.clone(), BackgroundHold { pid, since: now });
+        }
 
         let (label, source, resolved_detail, resolved_pane, duration, queued_detail) = match removed
         {
@@ -367,14 +415,14 @@ impl Bookkeeper {
         };
 
         let started_idle_countdown =
-            all_done_transition && lid_closed && self.config.auto_suspend_when_idle;
+            was_holding && !self.has_work() && lid_closed && self.config.auto_suspend_when_idle;
         if started_idle_countdown {
             self.idle_since = Some(now);
         } else if remaining_active == 0 && !lid_closed {
             self.idle_since = None;
         }
 
-        let should_release_guard_now = remaining_active == 0 && !lid_closed;
+        let should_release_guard_now = !self.has_work() && !lid_closed;
 
         StopEffects {
             was_tracked,
@@ -395,7 +443,7 @@ impl Bookkeeper {
     pub fn on_lid_opened(&mut self) -> bool {
         self.idle_since = None;
         self.safety_tripped = false;
-        self.active.is_empty()
+        !self.has_work()
     }
 
     pub fn on_safety_trip(&mut self) {
@@ -406,6 +454,7 @@ impl Bookkeeper {
     pub fn on_clear(&mut self, lid_closed: bool) -> (usize, bool) {
         let count = self.active.len();
         self.active.clear();
+        self.background.clear();
         self.peak_active_since_idle = 0;
         self.idle_since = None;
         self.safety_tripped = false;
@@ -426,7 +475,7 @@ impl Bookkeeper {
             }
         }
 
-        let had_active = !self.active.is_empty();
+        let had_work = self.has_work();
         let mut pruned = Vec::new();
         for id in stale_ids {
             if let Some(entry) = self.active.remove(&id) {
@@ -434,10 +483,21 @@ impl Bookkeeper {
             }
         }
 
+        let background_ttl = self.config.background_ttl;
+        let mut expired_background = Vec::new();
+        self.background.retain(|id, hold| {
+            let keep = hold.pid.is_none_or(&is_pid_alive)
+                && now.saturating_sub(hold.since) < background_ttl;
+            if !keep {
+                expired_background.push(id.clone());
+            }
+            keep
+        });
+
         let mut started_idle_countdown = false;
         let mut should_release_guard_now = false;
 
-        if had_active && self.active.is_empty() {
+        if had_work && !self.has_work() {
             self.peak_active_since_idle = 0;
             if lid_closed && self.config.auto_suspend_when_idle {
                 if self.idle_since.is_none() {
@@ -452,9 +512,9 @@ impl Bookkeeper {
 
         let mut suspend_idle = false;
         if let Some(since) = self.idle_since {
-            if !lid_closed || !self.active.is_empty() {
+            if !lid_closed || self.has_work() {
                 self.idle_since = None;
-                if self.active.is_empty() && !lid_closed {
+                if !self.has_work() && !lid_closed {
                     should_release_guard_now = true;
                 }
             } else if now.saturating_sub(since) >= self.config.idle_grace {
@@ -465,6 +525,7 @@ impl Bookkeeper {
 
         TickEffects {
             pruned,
+            expired_background,
             suspend_idle,
             started_idle_countdown,
             should_release_guard_now,
@@ -511,6 +572,8 @@ pub enum HookAction {
         outcome: AgentOutcome,
         /// The start of the last message of the agent in the turn.
         last_message: Option<String>,
+        /// Shell commands or monitors of the session still run in the background.
+        background_work: bool,
     },
     NeedsInput {
         id: String,
@@ -545,19 +608,18 @@ fn is_agent_envelope(prompt: &str) -> bool {
     .any(|prefix| prompt.starts_with(prefix))
 }
 
-/// Shell commands and monitors can run without end, so only subagents and workflows keep
-/// the session active. Field of the Claude Code `Stop` payload.
-fn has_running_subagent(payload: &Map<String, Value>) -> bool {
+/// Looks for a running task of one of the `types` in the Claude Code `Stop` payload.
+fn has_running_task(payload: &Map<String, Value>, types: &[&str]) -> bool {
     payload
         .get("background_tasks")
         .and_then(Value::as_array)
         .is_some_and(|tasks| {
             tasks.iter().any(|task| {
                 task.get("status").and_then(Value::as_str) == Some("running")
-                    && matches!(
-                        task.get("type").and_then(Value::as_str),
-                        Some("subagent" | "workflow")
-                    )
+                    && task
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| types.contains(&kind))
             })
         })
 }
@@ -775,7 +837,7 @@ pub fn parse_hook_payload(
 
             // If agy or Claude Code ends a turn while a subagent still runs in the background,
             // keep the agent active instead of stopping and suspending prematurely.
-            if (!fully_idle || obj.is_some_and(has_running_subagent))
+            if (!fully_idle || obj.is_some_and(|m| has_running_task(m, &["subagent", "workflow"])))
                 && outcome == AgentOutcome::Done
             {
                 HookAction::KeepAlive(turn)
@@ -783,10 +845,15 @@ pub fn parse_hook_payload(
                 let last_message = obj
                     .and_then(|m| m.get("last_assistant_message").and_then(Value::as_str))
                     .and_then(|s| truncate_snippet(s, 90));
+                // Shell commands and monitors can run without end (a dev server), so the turn
+                // finishes and they keep only the laptop awake, for a limited time.
+                let background_work = outcome == AgentOutcome::Done
+                    && obj.is_some_and(|m| has_running_task(m, &["shell", "monitor"]));
                 HookAction::Stop {
                     turn,
                     outcome,
                     last_message,
+                    background_work,
                 }
             }
         }
@@ -1353,10 +1420,7 @@ pub fn unwrap_agents_codex_args(args: &[String]) -> Option<(&str, &[String])> {
 /// Extracts `(provider, inner_args)` from `[<*tokenhub>, "run", <provider>, <opts...>, "--", <inner...>]`
 /// (or without `--`, trailing non-option args) when `<provider>` is `agy`, `claude`, or `codex`.
 pub fn unwrap_tokenhub_run_args(args: &[String]) -> Option<(&str, &[String])> {
-    if args.len() < 3
-        || path_basename(&args[0]) != Some("tokenhub")
-        || args[1] != "run"
-    {
+    if args.len() < 3 || path_basename(&args[0]) != Some("tokenhub") || args[1] != "run" {
         return None;
     }
     let provider = args[2].as_str();
@@ -2161,6 +2225,7 @@ mod tests {
         Bookkeeper::new(BookkeeperConfig {
             idle_grace: Duration::from_secs(30),
             agent_ttl: Duration::from_secs(600),
+            background_ttl: Duration::from_secs(7200),
             auto_suspend_when_idle: true,
             max_recent: 5,
         })
@@ -2481,6 +2546,7 @@ mod tests {
                 },
                 outcome: AgentOutcome::Done,
                 last_message: None,
+                background_work: false,
             }
         );
 
@@ -2501,6 +2567,7 @@ mod tests {
                 },
                 outcome: AgentOutcome::Done,
                 last_message: None,
+                background_work: false,
             }
         );
     }
@@ -2840,6 +2907,7 @@ mod tests {
                 },
                 outcome: AgentOutcome::Done,
                 last_message: None,
+                background_work: false,
             }
         );
 
@@ -2932,9 +3000,19 @@ mod tests {
                 bk.on_start(now, turn, None, None, keep_alive, lid_closed);
                 None
             }
-            HookAction::Stop { turn, outcome, .. } => {
-                Some(bk.on_stop(now, turn, None, outcome, lid_closed))
-            }
+            HookAction::Stop {
+                turn,
+                outcome,
+                background_work,
+                ..
+            } => Some(bk.on_stop_with_background(
+                now,
+                turn,
+                None,
+                outcome,
+                background_work,
+                lid_closed,
+            )),
             HookAction::NeedsInput { .. } => panic!("the sequence has no needs-input event"),
         }
     }
@@ -2986,6 +3064,73 @@ mod tests {
         )
         .expect("the turn after the hand-back stops the session");
         assert!(stop.started_idle_countdown);
+    }
+
+    #[test]
+    fn background_command_finishes_the_turn_but_keeps_the_laptop_awake() {
+        for kind in ["shell", "monitor"] {
+            let mut bk = test_bookkeeper();
+            let running =
+                claude_stop_payload(json!([{"id": "b1", "type": kind, "status": "running"}]));
+            let prompt = claude_prompt_payload("Build it");
+            deliver_hook(&mut bk, 0, &prompt, HookEvent::Start, true);
+            let stop = deliver_hook(&mut bk, 5, &running, HookEvent::Stop, true).unwrap();
+            assert_eq!(stop.remaining_active, 0);
+            assert_eq!(stop.sound, Some(SoundKind::AllAgentsDone));
+            assert!(!stop.started_idle_countdown);
+            assert_eq!(bk.background_ids(), ["sess-1"]);
+
+            let tick = bk.tick(Duration::from_secs(3600), true, |_| true);
+            assert!(!tick.suspend_idle && !tick.started_idle_countdown);
+            assert!(bk.should_hold_guard(true, 0));
+
+            // The result of the command starts a turn, and that turn leaves nothing behind.
+            let result = claude_prompt_payload("<task-notification>done");
+            deliver_hook(&mut bk, 3700, &result, HookEvent::Start, true);
+            let idle = claude_stop_payload(json!([]));
+            let stop = deliver_hook(&mut bk, 3710, &idle, HookEvent::Stop, true).unwrap();
+            assert!(stop.started_idle_countdown);
+            assert!(
+                bk.tick(Duration::from_secs(3740), true, |_| true)
+                    .suspend_idle
+            );
+        }
+    }
+
+    #[test]
+    fn background_hold_ends_at_its_time_limit() {
+        let mut bk = test_bookkeeper();
+        let running =
+            claude_stop_payload(json!([{"id": "b1", "type": "shell", "status": "running"}]));
+        let prompt = claude_prompt_payload("Start a server");
+        deliver_hook(&mut bk, 0, &prompt, HookEvent::Start, true);
+        deliver_hook(&mut bk, 10, &running, HookEvent::Stop, true);
+
+        let before = bk.tick(Duration::from_secs(7209), true, |_| true);
+        assert!(before.expired_background.is_empty());
+        let limit = bk.tick(Duration::from_secs(7210), true, |_| true);
+        assert_eq!(limit.expired_background, ["sess-1"]);
+        assert!(limit.started_idle_countdown && !limit.suspend_idle);
+        assert!(
+            bk.tick(Duration::from_secs(7240), true, |_| true)
+                .suspend_idle
+        );
+    }
+
+    #[test]
+    fn background_hold_ends_when_the_session_exits() {
+        let mut bk = test_bookkeeper();
+        let turn = AgentTurn::new("s", "proj", "claude");
+        bk.on_start(Duration::ZERO, turn.clone(), None, Some(42), false, false);
+        let now = Duration::from_secs(1);
+        let stop = bk.on_stop_with_background(now, turn, None, AgentOutcome::Done, true, false);
+        assert!(!stop.should_release_guard_now);
+        assert!(!bk.on_lid_opened());
+
+        let tick = bk.tick(Duration::from_secs(2), false, |_| false);
+        assert_eq!(tick.expired_background, ["s"]);
+        assert!(tick.should_release_guard_now);
+        assert!(!bk.should_hold_guard(false, 0));
     }
 
     const QUEUED_SESSION: &str = "0372dca6-bf86-4585-b53a-d40b1ec43fd6";
@@ -3545,6 +3690,7 @@ mod tests {
                 },
                 outcome: AgentOutcome::Done,
                 last_message: Some("done".into()),
+                background_work: false,
             }
         );
 
@@ -3566,6 +3712,7 @@ mod tests {
                 },
                 outcome: AgentOutcome::Canceled,
                 last_message: None,
+                background_work: false,
             }
         );
         assert_eq!(hook_stdout_response(HookEvent::Start, "codex"), "{}");

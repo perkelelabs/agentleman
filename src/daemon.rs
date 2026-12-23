@@ -256,12 +256,19 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                             last_message,
                             pytty_pane,
                             outcome,
+                            background_work,
                             reply,
                         } => {
                             let id = turn.id.clone();
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
-                            let eff =
-                                bookkeeper.on_stop(now, turn, pytty_pane, outcome, lid_closed);
+                            let eff = bookkeeper.on_stop_with_background(
+                                now,
+                                turn,
+                                pytty_pane,
+                                outcome,
+                                background_work,
+                                lid_closed,
+                            );
                             let _ = reply.send(
                                 json!({
                                     "ok": true,
@@ -282,6 +289,14 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 outcome.as_str(),
                                 eff.remaining_active
                             );
+                            if background_work && !cfg.bookkeeping.background_ttl.is_zero() {
+                                eprintln!(
+                                    "[agentleman-daemon] background [{}] {} ({id}): commands still run, staying awake for up to {}",
+                                    eff.source,
+                                    eff.label,
+                                    format_duration(cfg.bookkeeping.background_ttl)
+                                );
+                            }
 
                             if !cfg.no_beep {
                                 if let Some(sound) = eff.sound {
@@ -417,6 +432,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 "idle_remaining_secs": bookkeeper.idle_remaining(now).map(|d| d.as_secs()),
                                 "idle_grace_secs": cfg.bookkeeping.idle_grace.as_secs(),
                                 "active": active_json,
+                                "background": bookkeeper.background_ids(),
                                 "recent": recent_json,
                             });
                             let _ = reply.send(status.to_string());
@@ -773,6 +789,11 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                 eprintln!(
                     "[agentleman-daemon] pruned stale agent [{}] {} ({})",
                     stale.source, stale.label, stale.id
+                );
+            }
+            for id in &tick.expired_background {
+                eprintln!(
+                    "[agentleman-daemon] background commands of {id} no longer hold (time limit or session exit)"
                 );
             }
             if tick.started_idle_countdown {

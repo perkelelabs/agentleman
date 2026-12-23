@@ -44,6 +44,7 @@ pub enum IpcRequest {
         last_message: Option<String>,
         pytty_pane: Option<u64>,
         outcome: AgentOutcome,
+        background_work: bool,
         reply: SyncSender<String>,
     },
     NeedsInput {
@@ -199,6 +200,10 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                 .and_then(Value::as_str)
                 .map(AgentOutcome::from_str_lossy)
                 .unwrap_or(AgentOutcome::Done);
+            let background_work = val
+                .get("background_work")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             if tx
                 .send(IpcRequest::Stop {
@@ -206,6 +211,7 @@ fn handle_client(stream: UnixStream, tx: Sender<IpcRequest>) {
                     last_message,
                     pytty_pane,
                     outcome,
+                    background_work,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -366,6 +372,7 @@ pub fn send_stop(
     last_message: Option<&str>,
     pytty_pane: Option<u64>,
     outcome: AgentOutcome,
+    background_work: bool,
     timeout: Duration,
 ) -> Result<Value, String> {
     send_request_to(
@@ -380,6 +387,7 @@ pub fn send_stop(
             "last_message": last_message,
             "pytty_pane": pytty_pane,
             "outcome": outcome.as_str(),
+            "background_work": background_work,
         }),
         timeout,
     )
@@ -796,7 +804,9 @@ mod tests {
         assert_eq!(
             cands,
             vec![
-                PathBuf::from("/run/user/1000/.flatpak/com.perkelelabs.PyTTY/xdg-run/pytty/ipc.sock"),
+                PathBuf::from(
+                    "/run/user/1000/.flatpak/com.perkelelabs.PyTTY/xdg-run/pytty/ipc.sock"
+                ),
                 PathBuf::from("/run/user/1000/pytty/ipc.sock"),
                 PathBuf::from("/home/mpa/.local/state/pytty/ipc.sock"),
             ]

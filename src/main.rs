@@ -22,10 +22,10 @@ use bookkeeping::{
     AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
     HookFilterDecision, build_agent_base_command, build_agent_restore_command,
     codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
-    is_codex_app_server_args, is_non_interactive_agent_args_for, pytty_restore_owner_pid,
-    merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy,
-    parse_hook_payload, payload_is_subagent, remove_agy_hooks_json, remove_claude_settings_json,
-    remove_codex_hooks_json, render_systemd_unit, should_track_hook,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, merge_agy_hooks_json,
+    merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy, parse_hook_payload,
+    payload_is_subagent, pytty_restore_owner_pid, remove_agy_hooks_json,
+    remove_claude_settings_json, remove_codex_hooks_json, render_systemd_unit, should_track_hook,
     wrap_codex_restore_with_agents, wrap_restore_command_with_launcher,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
@@ -411,6 +411,10 @@ enum SubCmd {
         /// Seconds before an unrefreshed active agent entry is pruned as stale (0 = disabled)
         #[arg(long, default_value_t = 3600)]
         agent_ttl: u64,
+
+        /// Seconds that background commands of a finished Claude Code turn keep the laptop awake (0 = never)
+        #[arg(long, default_value_t = 7200)]
+        background_ttl: u64,
     },
 
     /// Register an active agent/task with the running daemon
@@ -1575,6 +1579,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
         SubCmd::Daemon {
             idle_grace,
             agent_ttl,
+            background_ttl,
         } => {
             let cfg = DaemonConfig {
                 wake: cli.wake_config(),
@@ -1582,6 +1587,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
                 bookkeeping: BookkeeperConfig {
                     idle_grace: Duration::from_secs(*idle_grace),
                     agent_ttl: Duration::from_secs(*agent_ttl),
+                    background_ttl: Duration::from_secs(*background_ttl),
                     auto_suspend_when_idle: !cli.no_suspend,
                     max_recent: 20,
                 },
@@ -1639,6 +1645,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
                 None,
                 pane,
                 out,
+                false,
                 Duration::from_millis(500),
             ) {
                 Ok(resp) => {
@@ -1965,12 +1972,14 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
             turn,
             outcome,
             last_message,
+            background_work,
         } => {
             let res = ipc::send_stop(
                 &turn,
                 last_message.as_deref(),
                 pane,
                 outcome,
+                background_work,
                 Duration::from_millis(250),
             );
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
@@ -2107,6 +2116,17 @@ fn print_daemon_summary(style: Style, st: &serde_json::Value, compact: bool) {
                 style.dim(&detail_suffix)
             );
         }
+    }
+
+    let background = st
+        .get("background")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    if background > 0 {
+        println!(
+            "  {}  {background} finished session(s) with running commands",
+            style.dim("backgr.")
+        );
     }
 
     let recent = st
