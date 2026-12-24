@@ -623,6 +623,12 @@ fn route_through_tokenhub(argv: Vec<String>) -> Vec<String> {
     }
 }
 
+/// Returns `true` when `argv` starts Claude Code directly in the home directory. Claude never
+/// saves trust for it, so its trust dialog would stop every restored session.
+fn needs_home_trust_skip(argv: &[String], cwd: &Path, home: &Path) -> bool {
+    agent_stagger_name(argv) == Some("claude") && cwd == home
+}
+
 pub fn run_launch(raw_command: &[String]) -> ExitCode {
     let stripped = strip_agentleman_launch_prefix(raw_command);
     if stripped.is_empty() {
@@ -648,6 +654,14 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
         // Register the command without the hub: each launch decides the routing again.
         register_pytty_restore_before_exec(&argv);
         argv = route_through_tokenhub(argv);
+    }
+
+    if let (Ok(cwd), Some(home)) = (env::current_dir(), env::var_os("HOME"))
+        && needs_home_trust_skip(&argv, &cwd, Path::new(&home))
+    {
+        // SAFETY: the launcher is about to exec; only a finished or stuck DNS probe thread
+        // can still exist, and `set_var` takes the std environment lock.
+        unsafe { env::set_var("CLAUDE_CODE_SANDBOXED", "1") };
     }
 
     let program = &argv[0];
@@ -706,6 +720,16 @@ mod tests {
         assert_eq!(wrap_with_tokenhub(hub, &s(&["vim", "a"])), None);
         assert_eq!(wrap_with_tokenhub(hub, &s(&["codex", "app-server"])), None);
         assert_eq!(wrap_with_tokenhub(hub, &[]), None);
+    }
+
+    #[test]
+    fn home_trust_skip_is_only_for_claude_in_the_home_directory() {
+        let home = Path::new("/home/u");
+        let hub = s(&["/h/tokenhub", "run", "claude", "--auto", "--", "--resume", "id"]);
+        assert!(needs_home_trust_skip(&hub, home, home));
+        assert!(needs_home_trust_skip(&s(&["claude"]), home, home));
+        assert!(!needs_home_trust_skip(&hub, Path::new("/home/u/dev"), home));
+        assert!(!needs_home_trust_skip(&s(&["agy"]), home, home));
     }
 
     #[test]

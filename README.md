@@ -84,6 +84,8 @@ agentleman --help              # show all flags and subcommands
 
 `agentleman launch -- <agent> ...` starts `agy`, `claude`, `codex` or `agents codex` after the network answers. PyTTY restore commands use it. When `~/.local/bin/tokenhub` exists and the hub answers, the agent runs through `tokenhub run <provider> --auto`, so a restored session does not start with expired local credentials. A resumed session waits up to 20 s for the hub (Enter skips the wait), then starts without it. `TOKENHUB_DISABLE=1` turns the routing off.
 
+Claude Code never saves trust for the home directory and asks "Trust this folder?" at each start there. For `claude` started directly in `$HOME`, `launch` sets `CLAUDE_CODE_SANDBOXED=1`, which skips the dialog. The variable is undocumented: check it when the dialog comes back after a Claude Code update.
+
 ## Installation
 
 ### From source (Rust / Cargo)
