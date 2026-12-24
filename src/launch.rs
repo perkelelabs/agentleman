@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ const DNS_TIMEOUT: Duration = Duration::from_millis(2_500);
 const TCP_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_SLICE: Duration = Duration::from_millis(500);
 const NON_TTY_MAX_WAIT: Duration = Duration::from_secs(15);
+const HUB_RESUME_MAX_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchState {
@@ -495,6 +496,133 @@ fn register_pytty_restore_before_exec(argv: &[String]) {
     );
 }
 
+/// Returns `true` when `argv` resumes a saved session, as PyTTY restore commands do.
+fn is_resume_argv(argv: &[String]) -> bool {
+    argv.iter().skip(1).any(|a| {
+        matches!(a.as_str(), "-r" | "--resume" | "--conversation" | "resume")
+            || a.starts_with("--resume=")
+            || a.starts_with("--conversation=")
+    })
+}
+
+/// Wraps a bare `agy`, `claude`, `codex` or `agents codex` command with
+/// `<tokenhub> run <provider> --auto`, as the `a`, `c` and `x` wrappers do. `--auto` keeps
+/// restored panes from stopping at the account picker. Returns `None` for commands that
+/// already run through the hub and for commands the hub does not serve.
+pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String]) -> Option<Vec<String>> {
+    if unwrap_tokenhub_run_args(argv).is_some() {
+        return None;
+    }
+    let s = |v: &str| v.to_string();
+    if let Some((agents_bin, inner)) = unwrap_agents_codex_args(argv) {
+        if is_codex_app_server_args(inner) {
+            return None;
+        }
+        let mut out = vec![
+            s(tokenhub),
+            s("run"),
+            s("codex"),
+            s("--auto"),
+            s("--bin"),
+            s(agents_bin),
+            s("--"),
+        ];
+        out.extend(inner.iter().cloned());
+        return Some(out);
+    }
+    let program = argv.first()?;
+    let provider = Path::new(program).file_name()?.to_str()?;
+    if !matches!(provider, "agy" | "claude" | "codex")
+        || (provider == "codex" && is_codex_app_server_args(argv))
+    {
+        return None;
+    }
+    let mut out = vec![s(tokenhub), s("run"), s(provider), s("--auto")];
+    if program.contains('/') {
+        out.extend([s("--bin"), program.clone()]);
+    }
+    out.push(s("--"));
+    // The hub adds its own `--no-server` to agy, and restore commands captured it.
+    out.extend(
+        argv[1..]
+            .iter()
+            .filter(|a| provider != "agy" || a.as_str() != "--no-server")
+            .cloned(),
+    );
+    Some(out)
+}
+
+fn tokenhub_path() -> Option<PathBuf> {
+    if env::var_os("TOKENHUB_DISABLE").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let home = env::var_os("HOME").filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(home).join(".local/bin/tokenhub");
+    path.is_file().then_some(path)
+}
+
+fn tokenhub_ping(tokenhub: &Path) -> bool {
+    Command::new(tokenhub)
+        .arg("ping")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+/// Pings the hub, retrying up to `max_wait` because the tailnet can come up after the
+/// network when panes are restored at boot.
+fn wait_for_tokenhub(tokenhub: &Path, max_wait: Duration) -> bool {
+    let is_tty = io::stdin().is_terminal();
+    let started = Instant::now();
+    let mut printed = false;
+    let ok = loop {
+        if tokenhub_ping(tokenhub) {
+            break true;
+        }
+        if started.elapsed() >= max_wait {
+            break false;
+        }
+        let mut err = io::stderr().lock();
+        let _ = write!(
+            err,
+            "\r\x1b[2KWaiting for tokenhub... {}s (Enter = start without it)",
+            started.elapsed().as_secs()
+        );
+        let _ = err.flush();
+        drop(err);
+        printed = true;
+        if sleep_or_enter_skip(PROBE_SLICE, is_tty) {
+            break false;
+        }
+    };
+    clear_status_line(printed);
+    ok
+}
+
+/// Routes `argv` through tokenhub when the hub answers. Without the hub the agent starts
+/// with its local credentials, which can be long expired.
+fn route_through_tokenhub(argv: Vec<String>) -> Vec<String> {
+    let Some(tokenhub) = tokenhub_path() else {
+        return argv;
+    };
+    let Some(wrapped) = tokenhub.to_str().and_then(|t| wrap_with_tokenhub(t, &argv)) else {
+        return argv;
+    };
+    let max_wait = if is_resume_argv(&argv) {
+        HUB_RESUME_MAX_WAIT
+    } else {
+        Duration::ZERO
+    };
+    if wait_for_tokenhub(&tokenhub, max_wait) {
+        wrapped
+    } else {
+        eprintln!("agentleman launch: tokenhub does not answer, using local credentials");
+        argv
+    }
+}
+
 pub fn run_launch(raw_command: &[String]) -> ExitCode {
     let stripped = strip_agentleman_launch_prefix(raw_command);
     if stripped.is_empty() {
@@ -517,7 +645,9 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
     }
 
     if is_online_agent {
+        // Register the command without the hub: each launch decides the routing again.
         register_pytty_restore_before_exec(&argv);
+        argv = route_through_tokenhub(argv);
     }
 
     let program = &argv[0];
@@ -547,6 +677,42 @@ mod tests {
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn wrap_with_tokenhub_routes_restored_agents_through_the_hub() {
+        let hub = "/h/tokenhub";
+        assert_eq!(
+            wrap_with_tokenhub(hub, &s(&["claude", "--foo", "--resume", "id"])),
+            Some(s(&[
+                hub, "run", "claude", "--auto", "--", "--foo", "--resume", "id"
+            ]))
+        );
+        assert_eq!(
+            wrap_with_tokenhub(hub, &s(&["/o/agy", "--no-server", "--resume", "id"])),
+            Some(s(&[
+                hub, "run", "agy", "--auto", "--bin", "/o/agy", "--", "--resume", "id"
+            ]))
+        );
+        let codex = wrap_with_tokenhub(hub, &s(&["/b/agents", "codex", "resume", "id"])).unwrap();
+        assert_eq!(
+            codex,
+            s(&[
+                hub, "run", "codex", "--auto", "--bin", "/b/agents", "--", "codex", "resume", "id"
+            ])
+        );
+        // Already routed, not an agent, or a server without a terminal: unchanged.
+        assert_eq!(wrap_with_tokenhub(hub, &codex), None);
+        assert_eq!(wrap_with_tokenhub(hub, &s(&["vim", "a"])), None);
+        assert_eq!(wrap_with_tokenhub(hub, &s(&["codex", "app-server"])), None);
+        assert_eq!(wrap_with_tokenhub(hub, &[]), None);
+    }
+
+    #[test]
+    fn is_resume_argv_matches_only_resumed_sessions() {
+        assert!(is_resume_argv(&s(&["claude", "--resume", "id"])));
+        assert!(is_resume_argv(&s(&["agents", "codex", "resume", "id"])));
+        assert!(!is_resume_argv(&s(&["claude", "--foo"])));
     }
 
     #[test]

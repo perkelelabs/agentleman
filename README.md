@@ -80,6 +80,10 @@ agentleman --help              # show all flags and subcommands
 - `127`: Wrapped command failed to start
 - `<code & 0xff>`: Exit code of wrapped command
 
+### Agent launches and tokenhub
+
+`agentleman launch -- <agent> ...` starts `agy`, `claude`, `codex` or `agents codex` after the network answers. PyTTY restore commands use it. When `~/.local/bin/tokenhub` exists and the hub answers, the agent runs through `tokenhub run <provider> --auto`, so a restored session does not start with expired local credentials. A resumed session waits up to 20 s for the hub (Enter skips the wait), then starts without it. `TOKENHUB_DISABLE=1` turns the routing off.
+
 ## Installation
 
 ### From source (Rust / Cargo)
