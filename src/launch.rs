@@ -666,6 +666,7 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
 
     let program = &argv[0];
     let args = &argv[1..];
+    emit_osc7_cwd_if_tty();
     let err = Command::new(program).args(args).exec();
     if err.kind() == io::ErrorKind::NotFound
         && !program.contains('/')
@@ -683,6 +684,52 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
     }
     eprintln!("agentleman launch: failed to exec {program}: {err}");
     ExitCode::FAILURE
+}
+
+/// Formats an OSC 7 working-directory escape sequence (`\x1b]7;file://<host><encoded_path>\x07`)
+/// so terminals attach `cwd` even when a foreground process runs directly without a shell.
+pub fn format_osc7_cwd(host: &str, cwd: &Path) -> Option<String> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let path_str = cwd.to_str()?;
+    let clean_host: String = host
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let mut encoded = String::with_capacity(path_str.len());
+    for &b in path_str.as_bytes() {
+        if matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/'
+        ) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(format!("\x1b]7;file://{clean_host}{encoded}\x07"))
+}
+
+fn emit_osc7_cwd_if_tty() {
+    if !io::stdout().is_terminal() {
+        return;
+    }
+    let Ok(cwd) = env::current_dir() else {
+        return;
+    };
+    let host = fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
+    if let Some(seq) = format_osc7_cwd(&host, &cwd) {
+        let mut out = io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+    }
 }
 
 #[cfg(test)]
@@ -1038,5 +1085,22 @@ mod tests {
             ])
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_osc7_cwd_encodes_absolute_paths_and_rejects_relative() {
+        assert_eq!(
+            format_osc7_cwd("x\n", Path::new("/home/mpa/dev/pkilo")),
+            Some("\x1b]7;file://x/home/mpa/dev/pkilo\x07".to_owned())
+        );
+        assert_eq!(
+            format_osc7_cwd("my host", Path::new("/home/mpa/oma kansio/äö")),
+            Some("\x1b]7;file://myhost/home/mpa/oma%20kansio/%C3%A4%C3%B6\x07".to_owned())
+        );
+        assert_eq!(
+            format_osc7_cwd("", Path::new("/tmp")),
+            Some("\x1b]7;file:///tmp\x07".to_owned())
+        );
+        assert_eq!(format_osc7_cwd("x", Path::new("relative/dir")), None);
     }
 }
