@@ -22,7 +22,7 @@ const DNS_TIMEOUT: Duration = Duration::from_millis(2_500);
 const TCP_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_SLICE: Duration = Duration::from_millis(500);
 const NON_TTY_MAX_WAIT: Duration = Duration::from_secs(15);
-const HUB_RESUME_MAX_WAIT: Duration = Duration::from_secs(20);
+const HUB_MAX_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchState {
@@ -496,15 +496,6 @@ fn register_pytty_restore_before_exec(argv: &[String]) {
     );
 }
 
-/// Returns `true` when `argv` resumes a saved session, as PyTTY restore commands do.
-fn is_resume_argv(argv: &[String]) -> bool {
-    argv.iter().skip(1).any(|a| {
-        matches!(a.as_str(), "-r" | "--resume" | "--conversation" | "resume")
-            || a.starts_with("--resume=")
-            || a.starts_with("--conversation=")
-    })
-}
-
 /// Wraps a bare `agy`, `claude`, `codex` or `agents codex` command with
 /// `<tokenhub> run <provider> --auto`, as the `a`, `c` and `x` wrappers do. `--auto` keeps
 /// restored panes from stopping at the account picker. Returns `None` for commands that
@@ -610,12 +601,7 @@ fn route_through_tokenhub(argv: Vec<String>) -> Vec<String> {
     let Some(wrapped) = tokenhub.to_str().and_then(|t| wrap_with_tokenhub(t, &argv)) else {
         return argv;
     };
-    let max_wait = if is_resume_argv(&argv) {
-        HUB_RESUME_MAX_WAIT
-    } else {
-        Duration::ZERO
-    };
-    if wait_for_tokenhub(&tokenhub, max_wait) {
+    if wait_for_tokenhub(&tokenhub, HUB_MAX_WAIT) {
         wrapped
     } else {
         eprintln!("agentleman launch: tokenhub does not answer, using local credentials");
@@ -777,13 +763,6 @@ mod tests {
         assert!(needs_home_trust_skip(&s(&["claude"]), home, home));
         assert!(!needs_home_trust_skip(&hub, Path::new("/home/u/dev"), home));
         assert!(!needs_home_trust_skip(&s(&["agy"]), home, home));
-    }
-
-    #[test]
-    fn is_resume_argv_matches_only_resumed_sessions() {
-        assert!(is_resume_argv(&s(&["claude", "--resume", "id"])));
-        assert!(is_resume_argv(&s(&["agents", "codex", "resume", "id"])));
-        assert!(!is_resume_argv(&s(&["claude", "--foo"])));
     }
 
     #[test]
