@@ -547,12 +547,12 @@ fn pid_ancestors(_start_pid: u32) -> Vec<u32> {
     Vec::new()
 }
 
-fn pytty_socket_owns_pane(
+fn find_live_pytty_pane(
     path: &Path,
-    pane: u64,
     ancestors: &[u32],
+    fallback_pane: Option<u64>,
     timeout: Duration,
-) -> Option<bool> {
+) -> Option<Option<u64>> {
     let mut stream = UnixStream::connect(path).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -569,74 +569,104 @@ fn pytty_socket_owns_pane(
     }
     let windows = parsed.get("result").and_then(Value::as_array)?;
     for w in windows {
-        let Some(tabs) = w.get("tabs").and_then(Value::as_array) else {
-            continue;
-        };
-        for t in tabs {
-            let Some(panes) = t.get("panes").and_then(Value::as_array) else {
+        let tab_panes = w
+            .get("tabs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("panes").and_then(Value::as_array))
+            .flatten();
+        let pinned_panes = w
+            .get("pinned")
+            .and_then(|p| p.get("panes"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for p in tab_panes.chain(pinned_panes) {
+            let Some(pane_id) = p.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            for p in panes {
-                if p.get("id").and_then(Value::as_u64) == Some(pane) {
-                    if ancestors.is_empty() {
-                        return Some(true);
-                    }
-                    let pane_pid = p.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    return Some(pane_pid != 0 && ancestors.contains(&pane_pid));
+            if ancestors.is_empty() {
+                if fallback_pane == Some(pane_id) {
+                    return Some(Some(pane_id));
+                }
+            } else {
+                let pane_pid = p.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if pane_pid != 0 && ancestors.contains(&pane_pid) {
+                    return Some(Some(pane_id));
                 }
             }
         }
     }
-    Some(false)
+    Some(None)
 }
 
-fn resolve_pytty_socket(
-    socket_override: Option<&Path>,
-    pane: u64,
-    pid: Option<u32>,
-    timeout: Duration,
-) -> Result<PathBuf, String> {
+fn candidate_pytty_sockets(socket_override: Option<&Path>) -> (Vec<PathBuf>, bool) {
     let env_socket = env::var("PYTTY_SOCKET").ok();
     let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
     let state_home = env::var("XDG_STATE_HOME").ok();
     let home = env::var("HOME").ok();
-    let (candidates, authoritative) = pytty_candidate_sockets(
+    pytty_candidate_sockets(
         socket_override,
         env_socket.as_deref(),
         runtime_dir.as_deref(),
         state_home.as_deref(),
         home.as_deref(),
-    );
+    )
+}
+
+fn resolve_pytty_target(
+    socket_override: Option<&Path>,
+    fallback_pane: Option<u64>,
+    pid: Option<u32>,
+    timeout: Duration,
+) -> Result<(PathBuf, u64), String> {
+    let (candidates, _authoritative) = candidate_pytty_sockets(socket_override);
     if candidates.is_empty() {
         return Err("no pytty socket path".to_string());
     }
-    if authoritative {
-        return Ok(candidates.into_iter().next().unwrap());
-    }
-
     let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
     if existing.is_empty() {
         return Err("no live pytty socket found".to_string());
     }
-    if existing.len() == 1 {
-        return Ok(existing.into_iter().next().unwrap());
-    }
 
-    // Multiple PyTTY instances exist (e.g. Flatpak + native): match the instance whose pane
-    // PID is an ancestor of `pid` (so colliding pane IDs never hit the wrong instance).
     let ancestors = pid.map(pid_ancestors).unwrap_or_default();
-    let mut fallback: Option<PathBuf> = None;
-    for path in existing {
-        match pytty_socket_owns_pane(&path, pane, &ancestors, timeout) {
-            Some(true) => return Ok(path),
-            Some(false) => {}
+    let mut any_answered = false;
+    for path in &existing {
+        match find_live_pytty_pane(path, &ancestors, fallback_pane, timeout) {
+            Some(Some(live_pane)) => return Ok((path.clone(), live_pane)),
+            Some(None) => any_answered = true,
             None => continue,
         }
-        if fallback.is_none() && ancestors.is_empty() {
-            fallback = Some(path);
-        }
     }
-    fallback.ok_or_else(|| format!("pane {pane} not found on any live pytty socket"))
+
+    if any_answered {
+        return Err("pane not found on any live pytty socket".to_string());
+    }
+    if existing.len() == 1
+        && let Some(pane) = fallback_pane
+    {
+        return Ok((existing.into_iter().next().unwrap(), pane));
+    }
+    Err("no responsive pytty socket found".to_string())
+}
+
+/// Resolves the live PyTTY pane ID for an agent process, matching its PID ancestry against
+/// live PyTTY IPC sockets so stale `PYTTY_PANE` values inherited across PyTTY restarts still
+/// jump to the right pane.
+pub fn resolve_live_pytty_pane(
+    socket_override: Option<&Path>,
+    fallback_pane: Option<u64>,
+    pid: Option<u32>,
+    timeout: Duration,
+) -> Option<u64> {
+    match resolve_pytty_target(socket_override, fallback_pane, pid, timeout) {
+        Ok((_path, live_pane)) => Some(live_pane),
+        // A responsive socket explicitly confirmed no matching pane exists: never collide.
+        Err(err) if err == "pane not found on any live pytty socket" => None,
+        // No live socket answered at all: keep fallback only when available.
+        Err(_) => fallback_pane,
+    }
 }
 
 fn send_pytty_ipc_request(path: &Path, payload: Value, timeout: Duration) -> Result<(), String> {
@@ -703,8 +733,8 @@ pub fn send_pytty_set_pane_title(
     title: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let path = resolve_pytty_socket(socket_override, pane, pid, timeout)?;
-    send_pytty_set_pane_title_to(&path, pane, title, timeout)
+    let (path, live_pane) = resolve_pytty_target(socket_override, Some(pane), pid, timeout)?;
+    send_pytty_set_pane_title_to(&path, live_pane, title, timeout)
 }
 
 fn send_pytty_set_pane_title_to(
@@ -732,8 +762,8 @@ pub fn send_pytty_set_restore_command(
     if command.is_empty() {
         return Err("empty restore command".to_string());
     }
-    let path = resolve_pytty_socket(socket_override, pane, pid, timeout)?;
-    send_pytty_set_restore_command_to(&path, pane, pid, command, timeout)
+    let (path, live_pane) = resolve_pytty_target(socket_override, Some(pane), pid, timeout)?;
+    send_pytty_set_restore_command_to(&path, live_pane, pid, command, timeout)
 }
 
 fn send_pytty_set_restore_command_to(
@@ -922,5 +952,46 @@ mod tests {
         assert_eq!(req["cmd"], json!("set-pane-title"));
         assert_eq!(req["pane"], json!(9));
         assert_eq!(req["title"], json!("Investigate UI"));
+    }
+
+    #[test]
+    fn find_live_pytty_pane_matches_ancestor_pid_over_stale_pane_id() {
+        let sock = PathBuf::from(format!(
+            "/tmp/agentleman-pytty-list-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let _ = writeln!(
+                    conn,
+                    r#"{{"v":1,"id":1,"ok":true,"result":[{{"tabs":[{{"panes":[{{"id":2,"pid":5572}},{{"id":4,"pid":5643}}]}}],"pinned":{{"panes":[{{"id":9,"pid":9001}}]}}}}]}}"#
+                );
+            }
+        });
+
+        // Stale PYTTY_PANE=4, but live ancestor PID 5572 now sits in pane 2.
+        assert_eq!(
+            find_live_pytty_pane(&sock, &[7777, 5572], Some(4), Duration::from_secs(2)),
+            Some(Some(2))
+        );
+        // Non-matching ancestor PID on a responsive socket returns None instead of colliding.
+        assert_eq!(
+            find_live_pytty_pane(&sock, &[8888], Some(4), Duration::from_secs(2)),
+            Some(None)
+        );
+        // Empty ancestors falls back to matching the requested pane ID.
+        assert_eq!(
+            find_live_pytty_pane(&sock, &[], Some(9), Duration::from_secs(2)),
+            Some(Some(9))
+        );
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
     }
 }

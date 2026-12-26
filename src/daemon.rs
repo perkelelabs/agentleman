@@ -322,6 +322,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 spawn_notification(
                                     notification_id(&id),
                                     eff.pytty_pane,
+                                    eff.pid,
                                     title,
                                     body,
                                 );
@@ -369,7 +370,18 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 &source,
                                 message.as_deref(),
                             );
-                            spawn_notification(notification_id(&id), pytty_pane, title, body);
+                            let needs_input_pid = bookkeeper
+                                .active_agents()
+                                .into_iter()
+                                .find(|a| a.id == id)
+                                .and_then(|a| a.pid);
+                            spawn_notification(
+                                notification_id(&id),
+                                pytty_pane,
+                                needs_input_pid,
+                                title,
+                                body,
+                            );
                         }
                         IpcRequest::Clear { reply } => {
                             let lid_closed = platform::read_lid_closed().unwrap_or(false);
@@ -519,7 +531,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 now,
                                 AgentTurn::new(&id, &label, &source),
                                 pane,
-                                None,
+                                tui.owner_pid,
                                 false,
                                 lid_closed,
                             );
@@ -599,6 +611,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
                                 spawn_notification(
                                     notification_id(&id),
                                     eff.pytty_pane,
+                                    eff.pid,
                                     title,
                                     body,
                                 );
@@ -859,11 +872,20 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Shows the notification on the PyTTY pane of the agent, so that a newer notification with
-/// the same ID replaces it, or else as a plain desktop notification.
-fn spawn_notification(nid: String, pane: Option<u64>, title: String, body: String) {
+/// Shows the notification on the PyTTY pane of the agent, resolving the live pane ID
+/// from the agent's PID ancestry so stale `PYTTY_PANE` values inherited across PyTTY
+/// restarts still jump to the right session. Falls back to a plain desktop notification.
+fn spawn_notification(
+    nid: String,
+    pane: Option<u64>,
+    pid: Option<u32>,
+    title: String,
+    body: String,
+) {
     thread::spawn(move || {
-        if let Some(pane_id) = pane
+        let live_pane =
+            crate::ipc::resolve_live_pytty_pane(None, pane, pid, Duration::from_millis(300));
+        if let Some(pane_id) = live_pane
             && platform::notify_pytty_pane(&nid, pane_id, &title, &body).is_ok()
         {
             return;

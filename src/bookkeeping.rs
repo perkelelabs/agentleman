@@ -130,6 +130,7 @@ pub struct StopEffects {
     pub source: String,
     pub detail: Option<String>,
     pub pytty_pane: Option<u64>,
+    pub pid: Option<u32>,
     pub remaining_active: usize,
     pub duration: Option<Duration>,
     pub sound: Option<SoundKind>,
@@ -354,29 +355,31 @@ impl Bookkeeper {
                 .insert(id.clone(), BackgroundHold { pid, since: now });
         }
 
-        let (label, source, resolved_detail, resolved_pane, duration, queued_detail) = match removed
-        {
-            Some(entry) => (
-                entry.label,
-                entry.source,
-                detail.or(entry.detail),
-                pytty_pane.or(entry.pytty_pane),
-                Some(now.saturating_sub(entry.started_at)),
-                entry.queued_detail,
-            ),
-            None => {
-                let (queued, previous_stop) =
-                    self.take_queued_prompt(&id, prompt_id.as_deref()).unzip();
-                (
-                    fallback_label,
-                    fallback_source,
-                    detail.or(queued),
-                    pytty_pane,
-                    previous_stop.map(|since| now.saturating_sub(since)),
-                    None,
-                )
-            }
-        };
+        let (label, source, resolved_detail, resolved_pane, resolved_pid, duration, queued_detail) =
+            match removed {
+                Some(entry) => (
+                    entry.label,
+                    entry.source,
+                    detail.or(entry.detail),
+                    pytty_pane.or(entry.pytty_pane),
+                    entry.pid,
+                    Some(now.saturating_sub(entry.started_at)),
+                    entry.queued_detail,
+                ),
+                None => {
+                    let (queued, previous_stop) =
+                        self.take_queued_prompt(&id, prompt_id.as_deref()).unzip();
+                    (
+                        fallback_label,
+                        fallback_source,
+                        detail.or(queued),
+                        pytty_pane,
+                        None,
+                        previous_stop.map(|since| now.saturating_sub(since)),
+                        None,
+                    )
+                }
+            };
 
         if was_tracked || outcome != AgentOutcome::Canceled {
             self.recent.push_front(FinishedAgent {
@@ -430,6 +433,7 @@ impl Bookkeeper {
             source,
             detail: resolved_detail,
             pytty_pane: resolved_pane,
+            pid: resolved_pid,
             remaining_active,
             duration,
             sound,
