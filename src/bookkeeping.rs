@@ -943,6 +943,8 @@ pub struct CodexTuiMatch {
     pub pytty_pane: Option<u64>,
     /// `PYTTY_SOCKET` read from the matched Codex TUI process environment, if present.
     pub pytty_socket: Option<PathBuf>,
+    /// PID of the matched TUI process itself.
+    pub pid: Option<u32>,
     /// Process / foreground pgrp ID to bind PyTTY's restore override to.
     pub owner_pid: Option<u32>,
     /// Full argv of the matched interactive Codex TUI process.

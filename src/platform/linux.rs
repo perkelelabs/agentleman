@@ -18,7 +18,7 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::bookkeeping::{
-    CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
+    AgentOutcome, CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
     classify_agent_cli_process, codex_effective_cwd, is_agents_codex_proxy,
     is_codex_app_server_args, is_non_interactive_agent_args_for, pytty_restore_owner_pid,
     lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids,
@@ -2164,6 +2164,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
     };
 
     struct Candidate {
+        pid: u32,
         pane: Option<u64>,
         socket: Option<PathBuf>,
         owner_pid: u32,
@@ -2242,6 +2243,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
             agents_proxy = Some(agents_path);
         }
         candidates.push(Candidate {
+            pid,
             pane,
             socket,
             owner_pid,
@@ -2259,6 +2261,7 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
         Some(c) => CodexTuiMatch {
             pytty_pane: unique_pane,
             pytty_socket: c.socket,
+            pid: Some(c.pid),
             owner_pid: Some(c.owner_pid),
             args: c.args,
             all_ignored,
@@ -2270,6 +2273,58 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
             ..CodexTuiMatch::default()
         },
     }
+}
+
+/// Lets `agents auto-title` (if installed) follow the topic of an interactive Codex session.
+/// `claude` and `agy` start it from a hook of their own. Codex runs a hook only after the user
+/// has trusted it, and a turn that ends is seen here without one.
+fn start_codex_auto_title(id: String, cwd: Option<String>, rollout: PathBuf) {
+    let Some(agents) = env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/agents"))
+        .filter(|path| path.is_file())
+    else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("codex-title".to_string())
+        .spawn(move || {
+            let tui = cwd
+                .as_deref()
+                .map(inspect_codex_tui_for_cwd)
+                .unwrap_or_default();
+            if tui.all_ignored {
+                return;
+            }
+            let mut cmd = Command::new(agents);
+            cmd.args(["auto-title", "hook", "--source", "codex"]);
+            if let Some(pid) = tui.pid {
+                cmd.args(["--host-pid", &pid.to_string()]);
+            }
+            if let Some(pane) = tui.pytty_pane {
+                cmd.env("PYTTY_PANE", pane.to_string());
+            }
+            if let Some(socket) = tui.pytty_socket {
+                cmd.env("PYTTY_SOCKET", socket);
+            }
+            let payload = serde_json::json!({
+                "session_id": id,
+                "transcript_path": rollout.to_string_lossy(),
+                "cwd": cwd,
+            });
+            let Ok(mut child) = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.to_string().as_bytes());
+            }
+            // It only starts a worker of its own and ends at once.
+            let _ = child.wait();
+        });
 }
 
 struct InotifyFd(libc::c_int);
@@ -2388,6 +2443,10 @@ impl CodexRolloutWatcher {
                         });
                     }
                     CodexRolloutEvent::StopIfActive { id, label, outcome } => {
+                        if outcome == AgentOutcome::Done {
+                            let cwd = state.parser.meta.as_ref().and_then(|m| m.cwd.clone());
+                            start_codex_auto_title(id.clone(), cwd, path.to_path_buf());
+                        }
                         let _ = tx.send(IpcRequest::RolloutStopIfActive {
                             id,
                             label,
