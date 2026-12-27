@@ -497,10 +497,10 @@ fn register_pytty_restore_before_exec(argv: &[String]) {
 }
 
 /// Wraps a bare `agy`, `claude`, `codex` or `agents codex` command with
-/// `<tokenhub> run <provider> --auto`, as the `a`, `c` and `x` wrappers do. `--auto` keeps
-/// restored panes from stopping at the account picker. Returns `None` for commands that
-/// already run through the hub and for commands the hub does not serve.
-pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String]) -> Option<Vec<String>> {
+/// `<tokenhub> run <provider> --auto`. `--auto` keeps restored panes from stopping at the
+/// account picker; `pick` leaves it out for the `a`, `c` and `x` wrappers. Returns `None` for
+/// commands that already run through the hub and for commands the hub does not serve.
+pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String], pick: bool) -> Option<Vec<String>> {
     if unwrap_tokenhub_run_args(argv).is_some() {
         return None;
     }
@@ -509,15 +509,11 @@ pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String]) -> Option<Vec<String>
         if is_codex_app_server_args(inner) {
             return None;
         }
-        let mut out = vec![
-            s(tokenhub),
-            s("run"),
-            s("codex"),
-            s("--auto"),
-            s("--bin"),
-            s(agents_bin),
-            s("--"),
-        ];
+        let mut out = vec![s(tokenhub), s("run"), s("codex")];
+        if !pick {
+            out.push(s("--auto"));
+        }
+        out.extend([s("--bin"), s(agents_bin), s("--")]);
         out.extend(inner.iter().cloned());
         return Some(out);
     }
@@ -528,7 +524,10 @@ pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String]) -> Option<Vec<String>
     {
         return None;
     }
-    let mut out = vec![s(tokenhub), s("run"), s(provider), s("--auto")];
+    let mut out = vec![s(tokenhub), s("run"), s(provider)];
+    if !pick {
+        out.push(s("--auto"));
+    }
     if program.contains('/') {
         out.extend([s("--bin"), program.clone()]);
     }
@@ -542,6 +541,9 @@ pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String]) -> Option<Vec<String>
     );
     Some(out)
 }
+
+/// Set by the `a`, `c` and `x` wrappers to get the account picker of tokenhub.
+const PICK_ENV: &str = "TOKENHUB_PICK";
 
 fn tokenhub_path() -> Option<PathBuf> {
     if env::var_os("TOKENHUB_DISABLE").is_some_and(|v| !v.is_empty()) {
@@ -594,11 +596,14 @@ fn wait_for_tokenhub(tokenhub: &Path, max_wait: Duration) -> bool {
 
 /// Routes `argv` through tokenhub when the hub answers. Without the hub the agent starts
 /// with its local credentials, which can be long expired.
-fn route_through_tokenhub(argv: Vec<String>) -> Vec<String> {
+fn route_through_tokenhub(argv: Vec<String>, pick: bool) -> Vec<String> {
     let Some(tokenhub) = tokenhub_path() else {
         return argv;
     };
-    let Some(wrapped) = tokenhub.to_str().and_then(|t| wrap_with_tokenhub(t, &argv)) else {
+    let Some(wrapped) = tokenhub
+        .to_str()
+        .and_then(|t| wrap_with_tokenhub(t, &argv, pick))
+    else {
         return argv;
     };
     if wait_for_tokenhub(&tokenhub, HUB_MAX_WAIT) {
@@ -639,8 +644,13 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
     if is_online_agent {
         // Register the command without the hub: each launch decides the routing again.
         register_pytty_restore_before_exec(&argv);
-        argv = route_through_tokenhub(argv);
+        let pick = env::var_os(PICK_ENV).is_some_and(|v| !v.is_empty());
+        argv = route_through_tokenhub(argv, pick);
     }
+    // Only for this launch, not for agents that start in the session.
+    // SAFETY: the launcher is about to exec; only a finished or stuck DNS probe thread
+    // can still exist, and `remove_var` takes the std environment lock.
+    unsafe { env::remove_var(PICK_ENV) };
 
     if let (Ok(cwd), Some(home)) = (env::current_dir(), env::var_os("HOME"))
         && needs_home_trust_skip(&argv, &cwd, Path::new(&home))
@@ -730,35 +740,73 @@ mod tests {
     fn wrap_with_tokenhub_routes_restored_agents_through_the_hub() {
         let hub = "/h/tokenhub";
         assert_eq!(
-            wrap_with_tokenhub(hub, &s(&["claude", "--foo", "--resume", "id"])),
+            wrap_with_tokenhub(hub, &s(&["claude", "--foo", "--resume", "id"]), false),
             Some(s(&[
                 hub, "run", "claude", "--auto", "--", "--foo", "--resume", "id"
             ]))
         );
         assert_eq!(
-            wrap_with_tokenhub(hub, &s(&["/o/agy", "--no-server", "--resume", "id"])),
+            wrap_with_tokenhub(hub, &s(&["/o/agy", "--no-server", "--resume", "id"]), false),
             Some(s(&[
                 hub, "run", "agy", "--auto", "--bin", "/o/agy", "--", "--resume", "id"
             ]))
         );
-        let codex = wrap_with_tokenhub(hub, &s(&["/b/agents", "codex", "resume", "id"])).unwrap();
+        let codex =
+            wrap_with_tokenhub(hub, &s(&["/b/agents", "codex", "resume", "id"]), false).unwrap();
         assert_eq!(
             codex,
             s(&[
-                hub, "run", "codex", "--auto", "--bin", "/b/agents", "--", "codex", "resume", "id"
+                hub,
+                "run",
+                "codex",
+                "--auto",
+                "--bin",
+                "/b/agents",
+                "--",
+                "codex",
+                "resume",
+                "id"
             ])
         );
         // Already routed, not an agent, or a server without a terminal: unchanged.
-        assert_eq!(wrap_with_tokenhub(hub, &codex), None);
-        assert_eq!(wrap_with_tokenhub(hub, &s(&["vim", "a"])), None);
-        assert_eq!(wrap_with_tokenhub(hub, &s(&["codex", "app-server"])), None);
-        assert_eq!(wrap_with_tokenhub(hub, &[]), None);
+        assert_eq!(wrap_with_tokenhub(hub, &codex, false), None);
+        assert_eq!(wrap_with_tokenhub(hub, &s(&["vim", "a"]), false), None);
+        assert_eq!(
+            wrap_with_tokenhub(hub, &s(&["codex", "app-server"]), false),
+            None
+        );
+        assert_eq!(wrap_with_tokenhub(hub, &[], false), None);
+        // The wrappers want the picker.
+        assert_eq!(
+            wrap_with_tokenhub(hub, &s(&["claude", "--foo"]), true),
+            Some(s(&[hub, "run", "claude", "--", "--foo"]))
+        );
+        assert_eq!(
+            wrap_with_tokenhub(hub, &s(&["/b/agents", "codex"]), true),
+            Some(s(&[
+                hub,
+                "run",
+                "codex",
+                "--bin",
+                "/b/agents",
+                "--",
+                "codex"
+            ]))
+        );
     }
 
     #[test]
     fn home_trust_skip_is_only_for_claude_in_the_home_directory() {
         let home = Path::new("/home/u");
-        let hub = s(&["/h/tokenhub", "run", "claude", "--auto", "--", "--resume", "id"]);
+        let hub = s(&[
+            "/h/tokenhub",
+            "run",
+            "claude",
+            "--auto",
+            "--",
+            "--resume",
+            "id",
+        ]);
         assert!(needs_home_trust_skip(&hub, home, home));
         assert!(needs_home_trust_skip(&s(&["claude"]), home, home));
         assert!(!needs_home_trust_skip(&hub, Path::new("/home/u/dev"), home));
@@ -1011,10 +1059,8 @@ mod tests {
 
     #[test]
     fn sanitize_agy_resume_args_handles_tokenhub_wrapper() {
-        let tmp = env::temp_dir().join(format!(
-            "agentleman-launch-hub-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            env::temp_dir().join(format!("agentleman-launch-hub-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("conversations")).unwrap();
         fs::write(tmp.join("conversations").join("existing-id.db"), b"").unwrap();
