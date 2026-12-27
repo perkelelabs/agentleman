@@ -280,6 +280,14 @@ pub fn inspect_codex_tui_for_cwd(_target_cwd: &str) -> CodexTuiMatch {
     CodexTuiMatch::default()
 }
 
+pub fn start_codex_auto_title(
+    _id: String,
+    _cwd: Option<String>,
+    _rollout: std::path::PathBuf,
+) -> Option<JoinHandle<()>> {
+    None
+}
+
 pub fn start_codex_rollout_watcher(
     _tx: Sender<IpcRequest>,
     _stop: Arc<AtomicBool>,

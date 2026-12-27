@@ -2277,17 +2277,22 @@ pub fn inspect_codex_tui_for_cwd(target_cwd: &str) -> CodexTuiMatch {
 
 /// Lets `agents auto-title` (if installed) follow the topic of an interactive Codex session.
 /// `claude` and `agy` start it from a hook of their own. Codex runs a hook only after the user
-/// has trusted it, and a turn that ends is seen here without one.
-fn start_codex_auto_title(id: String, cwd: Option<String>, rollout: PathBuf) {
-    let Some(agents) = env::var_os("HOME")
+/// has trusted it, and a turn that ends is seen in the rollout file without one.
+pub fn start_codex_auto_title(
+    id: String,
+    cwd: Option<String>,
+    rollout: PathBuf,
+) -> Option<JoinHandle<()>> {
+    let agents = env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/bin/agents"))
-        .filter(|path| path.is_file())
-    else {
-        return;
-    };
-    let _ = thread::Builder::new()
+        .filter(|path| path.is_file())?;
+    thread::Builder::new()
         .name("codex-title".to_string())
         .spawn(move || {
+            // Files of sessions on other computers arrive here too when they are synced.
+            if !is_open_in_codex(&rollout) {
+                return;
+            }
             let tui = cwd
                 .as_deref()
                 .map(inspect_codex_tui_for_cwd)
@@ -2324,7 +2329,26 @@ fn start_codex_auto_title(id: String, cwd: Option<String>, rollout: PathBuf) {
             }
             // It only starts a worker of its own and ends at once.
             let _ = child.wait();
-        });
+        })
+        .ok()
+}
+
+/// Whether a Codex process of this computer has the rollout file open.
+fn is_open_in_codex(rollout: &Path) -> bool {
+    let Ok(target) = fs::canonicalize(rollout) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let dir = entry.path();
+        fs::read_to_string(dir.join("comm")).is_ok_and(|comm| comm.starts_with("codex"))
+            && fs::read_dir(dir.join("fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|link| link == target))
+            })
+    })
 }
 
 struct InotifyFd(libc::c_int);
@@ -2418,6 +2442,8 @@ impl CodexRolloutWatcher {
 
         let mut reader = BufReader::new(file);
         let mut raw_line = Vec::new();
+        // A file can come with many turns at once; one title is enough.
+        let mut done = None;
         loop {
             raw_line.clear();
             let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
@@ -2444,8 +2470,7 @@ impl CodexRolloutWatcher {
                     }
                     CodexRolloutEvent::StopIfActive { id, label, outcome } => {
                         if outcome == AgentOutcome::Done {
-                            let cwd = state.parser.meta.as_ref().and_then(|m| m.cwd.clone());
-                            start_codex_auto_title(id.clone(), cwd, path.to_path_buf());
+                            done = Some(id.clone());
                         }
                         let _ = tx.send(IpcRequest::RolloutStopIfActive {
                             id,
@@ -2456,6 +2481,10 @@ impl CodexRolloutWatcher {
                     }
                 }
             }
+        }
+        if let Some(id) = done {
+            let cwd = state.parser.meta.as_ref().and_then(|m| m.cwd.clone());
+            let _ = start_codex_auto_title(id, cwd, path.to_path_buf());
         }
     }
 

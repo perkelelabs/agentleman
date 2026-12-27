@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use bookkeeping::{
     AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
     HookFilterDecision, build_agent_base_command, build_agent_restore_command,
-    codex_config_has_trusted_hooks, extract_hook_cwd, hook_stdout_response,
+    codex_config_has_trusted_hooks, extract_hook_cwd, extract_hook_transcript, hook_stdout_response,
     is_codex_app_server_args, is_non_interactive_agent_args_for, merge_agy_hooks_json,
     merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy, parse_hook_payload,
     payload_is_subagent, pytty_restore_owner_pid, remove_agy_hooks_json,
@@ -1982,6 +1982,19 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
                 background_work,
                 Duration::from_millis(250),
             );
+            // Without a daemon (as in a container) nobody else sees that the turn ended.
+            if res.is_err()
+                && turn.source == "codex"
+                && outcome == AgentOutcome::Done
+                && let Some(rollout) = extract_hook_transcript(&raw)
+                && let Some(started) = platform::start_codex_auto_title(
+                    turn.id.clone(),
+                    extract_hook_cwd(&raw),
+                    rollout,
+                )
+            {
+                let _ = started.join();
+            }
             if res.is_err() && !cli.no_beep && outcome != AgentOutcome::Canceled {
                 spawn_detached_sound(match outcome {
                     AgentOutcome::Error => "agent-error",

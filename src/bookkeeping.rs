@@ -883,6 +883,17 @@ pub fn extract_hook_cwd(raw_stdin: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Extracts the `transcript_path` of a hook JSON payload.
+pub fn extract_hook_transcript(raw_stdin: &str) -> Option<PathBuf> {
+    let parsed: Value = serde_json::from_str(raw_stdin.trim()).ok()?;
+    parsed
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Returns `true` if the hook JSON payload indicates a subagent event (non-empty `agent_id`).
 pub fn payload_is_subagent(raw_stdin: &str) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_stdin.trim()) else {
