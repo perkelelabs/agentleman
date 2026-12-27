@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bookkeeping::{
-    is_codex_app_server_args, is_non_interactive_agent_args_for, parse_env_truthy,
-    strip_agentleman_launch_prefix, unwrap_agents_codex_args, unwrap_tokenhub_run_args,
-    wrap_restore_command_with_launcher,
+    NO_BOX_ENV, is_codex_app_server_args, is_non_interactive_agent_args_for, keep_box_choice,
+    parse_env_truthy, strip_agentleman_launch_prefix, unwrap_agents_codex_args,
+    unwrap_tokenhub_run_args, wrap_restore_command_with_launcher,
 };
 
 const BURST_WINDOW_MS: u64 = 15_000;
@@ -467,7 +467,7 @@ pub fn should_register_pytty_restore_before_exec(
         .filter(|&p| p != 0)
 }
 
-fn register_pytty_restore_before_exec(argv: &[String]) {
+fn register_pytty_restore_before_exec(argv: &[String], is_without_box: bool) {
     let pytty_pane = env::var("PYTTY_PANE").ok();
     let nested = env::var("AGY_NESTED_DELEGATE").ok();
     let ignore_env = parse_env_truthy(env::var("AGENTLEMAN_IGNORE").ok().as_deref())
@@ -486,7 +486,10 @@ fn register_pytty_restore_before_exec(argv: &[String]) {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let wrapped = wrap_restore_command_with_launcher(&stable_agentleman_path(), argv.to_vec());
+    let wrapped = keep_box_choice(
+        wrap_restore_command_with_launcher(&stable_agentleman_path(), argv.to_vec()),
+        is_without_box,
+    );
     let _ = crate::ipc::send_pytty_set_restore_command(
         pytty_socket.as_deref(),
         pane_id,
@@ -518,7 +521,8 @@ pub fn wrap_with_tokenhub(tokenhub: &str, argv: &[String], pick: bool) -> Option
         return Some(out);
     }
     let program = argv.first()?;
-    let provider = Path::new(program).file_name()?.to_str()?;
+    let name = Path::new(program).file_name()?.to_str()?;
+    let provider = name.strip_suffix("-box").unwrap_or(name);
     if !matches!(provider, "agy" | "claude" | "codex")
         || (provider == "codex" && is_codex_app_server_args(argv))
     {
@@ -620,7 +624,43 @@ fn needs_home_trust_skip(argv: &[String], cwd: &Path, home: &Path) -> bool {
     agent_stagger_name(argv) == Some("claude") && cwd == home
 }
 
-pub fn run_launch(raw_command: &[String]) -> ExitCode {
+/// The agent of `argv` in a box of koppi: `claude-box`, `codex-box` or `agy-box` in the place of the program, when
+/// `find` has it.
+pub fn wrap_with_box(
+    argv: &[String],
+    find: impl Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    if unwrap_tokenhub_run_args(argv).is_some() {
+        return None;
+    }
+    let (provider, args) = match unwrap_agents_codex_args(argv) {
+        Some((_, inner)) => ("codex", &inner[1..]),
+        None => (Path::new(argv.first()?).file_name()?.to_str()?, &argv[1..]),
+    };
+    if !matches!(provider, "agy" | "claude" | "codex")
+        || (provider == "codex" && is_codex_app_server_args(argv))
+    {
+        return None;
+    }
+    let mut out = vec![find(&format!("{provider}-box"))?];
+    out.extend(args.iter().cloned());
+    Some(out)
+}
+
+fn local_program(name: &str) -> Option<String> {
+    let path = PathBuf::from(env::var_os("HOME")?)
+        .join(".local/bin")
+        .join(name);
+    path.is_file().then(|| path.to_str().map(str::to_string))?
+}
+
+pub fn run_launch(raw_command: &[String], no_box: bool) -> ExitCode {
+    let is_without_box = no_box || parse_env_truthy(env::var(NO_BOX_ENV).ok().as_deref());
+    if is_without_box {
+        // The agent has it in its environment, so that its hooks find the choice.
+        // SAFETY: no other thread is there yet.
+        unsafe { env::set_var(NO_BOX_ENV, "1") };
+    }
     let stripped = strip_agentleman_launch_prefix(raw_command);
     if stripped.is_empty() {
         eprintln!("agentleman launch: missing command");
@@ -643,8 +683,11 @@ pub fn run_launch(raw_command: &[String]) -> ExitCode {
 
     if is_online_agent {
         // Register the command without the hub: each launch decides the routing again.
-        register_pytty_restore_before_exec(&argv);
+        register_pytty_restore_before_exec(&argv, is_without_box);
         let pick = env::var_os(PICK_ENV).is_some_and(|v| !v.is_empty());
+        if !is_without_box && let Some(boxed) = wrap_with_box(&argv, local_program) {
+            argv = boxed;
+        }
         argv = route_through_tokenhub(argv, pick);
     }
     // Only for this launch, not for agents that start in the session.
@@ -734,6 +777,30 @@ mod tests {
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn an_agent_goes_into_a_box_and_through_the_hub() {
+        let find = |name: &str| Some(format!("/h/{name}"));
+        let boxed = wrap_with_box(&s(&["claude", "--foo"]), find).unwrap();
+        assert_eq!(boxed, s(&["/h/claude-box", "--foo"]));
+        assert_eq!(
+            wrap_with_tokenhub("/h/tokenhub", &boxed, false),
+            Some(s(&[
+                "/h/tokenhub",
+                "run",
+                "claude",
+                "--auto",
+                "--bin",
+                "/h/claude-box",
+                "--",
+                "--foo"
+            ]))
+        );
+        let codex = wrap_with_box(&s(&["/b/agents", "codex", "resume", "id"]), find).unwrap();
+        assert_eq!(codex, s(&["/h/codex-box", "resume", "id"]));
+        assert_eq!(wrap_with_box(&s(&["claude"]), |_| None), None);
+        assert_eq!(wrap_with_box(&s(&["vim"]), find), None);
     }
 
     #[test]

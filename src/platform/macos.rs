@@ -272,6 +272,10 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     HookHostProcess::default()
 }
 
+pub fn inspect_box_host() -> Option<HookHostProcess> {
+    None
+}
+
 pub fn inspect_hook_host_process_from(_start_pid: u32) -> HookHostProcess {
     HookHostProcess::default()
 }

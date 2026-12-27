@@ -21,12 +21,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use bookkeeping::{
     AgentOutcome, AgentTurn, BookkeeperConfig, HookAction, HookEnvContext, HookEvent,
     HookFilterDecision, build_agent_base_command, build_agent_restore_command,
-    codex_config_has_trusted_hooks, extract_hook_cwd, extract_hook_transcript, hook_stdout_response,
-    is_codex_app_server_args, is_non_interactive_agent_args_for, merge_agy_hooks_json,
-    merge_claude_settings_json, merge_codex_hooks_json, parse_env_truthy, parse_hook_payload,
-    payload_is_subagent, pytty_restore_owner_pid, remove_agy_hooks_json,
-    remove_claude_settings_json, remove_codex_hooks_json, render_systemd_unit, should_track_hook,
-    wrap_codex_restore_with_agents, wrap_restore_command_with_launcher,
+    codex_config_has_trusted_hooks, extract_hook_cwd, extract_hook_transcript,
+    hook_stdout_response, is_codex_app_server_args, is_non_interactive_agent_args_for,
+    keep_box_choice, merge_agy_hooks_json, merge_claude_settings_json, merge_codex_hooks_json,
+    parse_env_truthy, parse_hook_payload, payload_is_subagent, pytty_restore_owner_pid,
+    remove_agy_hooks_json, remove_claude_settings_json, remove_codex_hooks_json,
+    render_systemd_unit, should_track_hook, wrap_codex_restore_with_agents,
+    wrap_restore_command_with_launcher,
 };
 use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use daemon::DaemonConfig;
@@ -466,6 +467,9 @@ enum SubCmd {
 
     /// Wait for network readiness, stagger cold-start bursts, and exec an agent CLI in place
     Launch {
+        /// Without a box of koppi
+        #[arg(long)]
+        no_box: bool,
         /// Command and arguments to run (separate with `--`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
@@ -1677,7 +1681,7 @@ fn dispatch_subcommand(cli: &Cli, sub: &SubCmd) -> ExitCode {
             }
         }
         SubCmd::Hook { event, source } => run_hook(cli, HookEvent::from(*event), source),
-        SubCmd::Launch { command } => launch::run_launch(command),
+        SubCmd::Launch { no_box, command } => launch::run_launch(command, *no_box),
         SubCmd::SyncRestore {
             source,
             id,
@@ -1743,11 +1747,13 @@ struct SyncHostTarget {
     owner_pid: u32,
     args: Vec<String>,
     agents_proxy: Option<PathBuf>,
+    is_without_box: bool,
 }
 
 fn inspect_sync_host_target(parent_pid: Option<u32>) -> Option<SyncHostTarget> {
     let start_pid = parent_pid.unwrap_or_else(std::os::unix::process::parent_id);
-    let host = platform::inspect_hook_host_process_from(start_pid);
+    let host = platform::inspect_box_host()
+        .unwrap_or_else(|| platform::inspect_hook_host_process_from(start_pid));
     let host_pid = host.pid?;
     if host.has_agent_ancestor
         || host.host_nested_delegate_env
@@ -1776,6 +1782,7 @@ fn inspect_sync_host_target(parent_pid: Option<u32>) -> Option<SyncHostTarget> {
         owner_pid,
         args: host.args,
         agents_proxy: host.agents_proxy,
+        is_without_box: host.is_without_box,
     })
 }
 
@@ -1802,8 +1809,10 @@ fn run_sync_restore(
     if let Some(ref agents_path) = target.agents_proxy {
         restore_cmd = wrap_codex_restore_with_agents(agents_path, restore_cmd);
     }
-    let wrapped_cmd =
-        wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
+    let wrapped_cmd = keep_box_choice(
+        wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd),
+        target.is_without_box,
+    );
     if ipc::send_pytty_set_restore_command(
         target.pytty_socket.as_deref(),
         target.pane_id,
@@ -1943,8 +1952,10 @@ fn run_hook(cli: &Cli, event: HookEvent, source: &str) -> ExitCode {
         if let Some(agents_path) = agents_proxy {
             restore_cmd = wrap_codex_restore_with_agents(agents_path, restore_cmd);
         }
-        let wrapped_cmd =
-            wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd);
+        let wrapped_cmd = keep_box_choice(
+            wrap_restore_command_with_launcher(&launch::stable_agentleman_path(), restore_cmd),
+            hook_ctx.host.is_without_box,
+        );
         if let Err(err) = ipc::send_pytty_set_restore_command(
             pytty_socket.as_deref(),
             pane_id,

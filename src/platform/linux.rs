@@ -20,8 +20,8 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::bookkeeping::{
     AgentOutcome, CodexRolloutEvent, CodexRolloutParser, CodexTuiMatch, HookHostProcess,
     classify_agent_cli_process, codex_effective_cwd, is_agents_codex_proxy,
-    is_codex_app_server_args, is_non_interactive_agent_args_for, pytty_restore_owner_pid,
-    lookup_proc_environ, parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids,
+    is_codex_app_server_args, is_non_interactive_agent_args_for, lookup_proc_environ,
+    parse_env_truthy, parse_proc_cmdline, parse_proc_stat_ids, pytty_restore_owner_pid,
     select_unique_pytty_pane,
 };
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
@@ -2067,8 +2067,40 @@ fn inspect_agents_codex_parent(
 /// process (`agy`, `claude`, or `codex`), inspect its argv/TTY/environ, and detect whether it is
 /// nested inside another agent CLI process.
 pub fn inspect_hook_host_process() -> HookHostProcess {
+    if let Some(host) = inspect_box_host() {
+        return host;
+    }
     let ppid = unsafe { libc::getppid() as u32 };
     inspect_hook_host_process_from(ppid)
+}
+
+/// The box that koppi runs this hook for, see `parse_box_host`.
+pub fn inspect_box_host() -> Option<HookHostProcess> {
+    let var = |name: &str| std::env::var(name).ok();
+    let (pid, name, args) = crate::bookkeeping::parse_box_host(
+        var("AGENTLEMAN_BOX_PID").as_deref(),
+        var("AGENTLEMAN_BOX_ARGS").as_deref(),
+    )?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, pgrp, tty_nr, tpgid) = parse_proc_stat_ids(&stat)?;
+    let agents_proxy = crate::bookkeeping::unwrap_agents_codex_args(&args)
+        .map(|(agents, _)| PathBuf::from(agents));
+    // The restore command puts `agents` in front again.
+    let args = if agents_proxy.is_some() {
+        args[1..].to_vec()
+    } else {
+        args
+    };
+    Some(HookHostProcess {
+        pid: Some(pid),
+        pgrp: Some(pgrp),
+        tpgid: Some(tpgid),
+        name: Some(name),
+        args,
+        has_tty: Some(tty_nr != 0),
+        agents_proxy,
+        ..HookHostProcess::default()
+    })
 }
 
 /// Same as [`inspect_hook_host_process`], starting the `/proc` ancestor walk at `start_pid`.
@@ -2108,6 +2140,10 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
                 host.has_tty = Some(tty_nr != 0);
+                host.is_without_box = parse_env_truthy(lookup_proc_environ(
+                    &environ,
+                    crate::bookkeeping::NO_BOX_ENV,
+                ));
                 host.host_nested_delegate_env =
                     parse_env_truthy(lookup_proc_environ(&environ, "AGY_NESTED_DELEGATE"));
                 host.host_ignore_env =
