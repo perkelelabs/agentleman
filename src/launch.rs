@@ -568,54 +568,49 @@ fn tokenhub_ping(tokenhub: &Path) -> bool {
         .is_ok_and(|st| st.success())
 }
 
-/// Pings the hub, retrying up to `max_wait` because the tailnet can come up after the
-/// network when panes are restored at boot.
-fn wait_for_tokenhub(tokenhub: &Path, max_wait: Duration) -> bool {
-    let is_tty = io::stdin().is_terminal();
+/// Pings the hub until it answers, because the tailnet can come up after the network when panes
+/// are restored at boot. Returns `false` after `max_wait` (`None`: waits until Ctrl-C).
+fn wait_for_tokenhub(ping: impl Fn() -> bool, max_wait: Option<Duration>) -> bool {
     let started = Instant::now();
     let mut printed = false;
     let ok = loop {
-        if tokenhub_ping(tokenhub) {
+        if ping() {
             break true;
         }
-        if started.elapsed() >= max_wait {
+        if max_wait.is_some_and(|max| started.elapsed() >= max) {
             break false;
         }
         let mut err = io::stderr().lock();
         let _ = write!(
             err,
-            "\r\x1b[2KWaiting for tokenhub... {}s (Enter = start without it)",
+            "\r\x1b[2KWaiting for tokenhub... {}s (Ctrl-C = stop)",
             started.elapsed().as_secs()
         );
         let _ = err.flush();
         drop(err);
         printed = true;
-        if sleep_or_enter_skip(PROBE_SLICE, is_tty) {
-            break false;
-        }
+        thread::sleep(PROBE_SLICE);
     };
     clear_status_line(printed);
     ok
 }
 
-/// Routes `argv` through tokenhub when the hub answers. Without the hub the agent starts
-/// with its local credentials, which can be long expired.
-fn route_through_tokenhub(argv: Vec<String>, pick: bool) -> Vec<String> {
+/// Routes `argv` through tokenhub. Never falls back to the local credentials: a session would keep
+/// them for its whole life and fail when they expire. Returns `None` when the hub does not answer
+/// and there is no terminal to wait in.
+fn route_through_tokenhub(argv: Vec<String>, pick: bool) -> Option<Vec<String>> {
     let Some(tokenhub) = tokenhub_path() else {
-        return argv;
+        return Some(argv);
     };
     let Some(wrapped) = tokenhub
         .to_str()
         .and_then(|t| wrap_with_tokenhub(t, &argv, pick))
     else {
-        return argv;
+        return Some(argv);
     };
-    if wait_for_tokenhub(&tokenhub, HUB_MAX_WAIT) {
-        wrapped
-    } else {
-        eprintln!("agentleman launch: tokenhub does not answer, using local credentials");
-        argv
-    }
+    let attended = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let max_wait = (!attended).then_some(HUB_MAX_WAIT);
+    wait_for_tokenhub(|| tokenhub_ping(&tokenhub), max_wait).then_some(wrapped)
 }
 
 /// Returns `true` when `argv` starts Claude Code directly in the home directory. Claude never
@@ -688,7 +683,14 @@ pub fn run_launch(raw_command: &[String], no_box: bool) -> ExitCode {
         if !is_without_box && let Some(boxed) = wrap_with_box(&argv, local_program) {
             argv = boxed;
         }
-        argv = route_through_tokenhub(argv, pick);
+        let Some(routed) = route_through_tokenhub(argv, pick) else {
+            eprintln!(
+                "agentleman launch: tokenhub does not answer, so the agent was not started \
+                 (TOKENHUB_DISABLE=1 starts it with the local credentials)"
+            );
+            return ExitCode::FAILURE;
+        };
+        argv = routed;
     }
     // Only for this launch, not for agents that start in the session.
     // SAFETY: the launcher is about to exec; only a finished or stuck DNS probe thread
@@ -777,6 +779,23 @@ mod tests {
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn waits_for_tokenhub_until_it_answers_or_the_limit() {
+        let pings = std::cell::Cell::new(0);
+        let up_at = |n: u32| {
+            pings.set(0);
+            let pings = &pings;
+            move || {
+                pings.set(pings.get() + 1);
+                pings.get() >= n
+            }
+        };
+        assert!(wait_for_tokenhub(up_at(3), None));
+        assert_eq!(pings.get(), 3);
+        assert!(!wait_for_tokenhub(up_at(9), Some(Duration::ZERO)));
+        assert_eq!(pings.get(), 1);
     }
 
     #[test]
