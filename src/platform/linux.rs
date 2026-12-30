@@ -2067,19 +2067,19 @@ fn inspect_agents_codex_parent(
 /// process (`agy`, `claude`, or `codex`), inspect its argv/TTY/environ, and detect whether it is
 /// nested inside another agent CLI process.
 pub fn inspect_hook_host_process() -> HookHostProcess {
-    if let Some(host) = inspect_box_host() {
+    if let Some(host) = inspect_koppi_host() {
         return host;
     }
     let ppid = unsafe { libc::getppid() as u32 };
     inspect_hook_host_process_from(ppid)
 }
 
-/// The box that koppi runs this hook for, see `parse_box_host`.
-pub fn inspect_box_host() -> Option<HookHostProcess> {
+/// The koppi that this hook runs for, see `parse_koppi_host`.
+pub fn inspect_koppi_host() -> Option<HookHostProcess> {
     let var = |name: &str| std::env::var(name).ok();
-    let (pid, name, args) = crate::bookkeeping::parse_box_host(
-        var("AGENTLEMAN_BOX_PID").as_deref(),
-        var("AGENTLEMAN_BOX_ARGS").as_deref(),
+    let (pid, name, args) = crate::bookkeeping::parse_koppi_host(
+        var("AGENTLEMAN_KOPPI_PID").as_deref(),
+        var("AGENTLEMAN_KOPPI_ARGS").as_deref(),
     )?;
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, pgrp, tty_nr, tpgid) = parse_proc_stat_ids(&stat)?;
@@ -2140,10 +2140,9 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
                 host.has_tty = Some(tty_nr != 0);
-                host.is_without_box = parse_env_truthy(lookup_proc_environ(
-                    &environ,
-                    crate::bookkeeping::NO_BOX_ENV,
-                ));
+                host.is_without_koppi = crate::bookkeeping::NO_KOPPI_ENV
+                    .iter()
+                    .any(|name| parse_env_truthy(lookup_proc_environ(&environ, name)));
                 host.host_nested_delegate_env =
                     parse_env_truthy(lookup_proc_environ(&environ, "AGY_NESTED_DELEGATE"));
                 host.host_ignore_env =

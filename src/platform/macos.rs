@@ -272,7 +272,7 @@ pub fn inspect_hook_host_process() -> HookHostProcess {
     HookHostProcess::default()
 }
 
-pub fn inspect_box_host() -> Option<HookHostProcess> {
+pub fn inspect_koppi_host() -> Option<HookHostProcess> {
     None
 }
 

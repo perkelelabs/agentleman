@@ -941,8 +941,8 @@ pub struct HookHostProcess {
     /// Explicit opt-out/opt-in found in the hosting process environ (fallback if hook env was scrubbed).
     pub host_ignore_env: bool,
     pub host_force_env: bool,
-    /// The agent runs without a box of koppi because the user said so.
-    pub is_without_box: bool,
+    /// The agent runs without a koppi because the user said so.
+    pub is_without_koppi: bool,
     /// Stable path to `agents` when the hosting `codex` process runs inside `agents codex` / `ai`.
     pub agents_proxy: Option<PathBuf>,
     /// Foreground owner PID of the outer `agents`/`ai` PTY proxy when present.
@@ -1420,7 +1420,7 @@ fn strip_one_launch_prefix(argv: &[String]) -> Option<&[String]> {
         return None;
     }
     let rest = match rest {
-        [flag, rest @ ..] if flag == NO_BOX_FLAG => rest,
+        [flag, rest @ ..] if flag == NO_KOPPI_FLAG || flag == "--no-box" => rest,
         all => all,
     };
     match rest {
@@ -1429,24 +1429,24 @@ fn strip_one_launch_prefix(argv: &[String]) -> Option<&[String]> {
     }
 }
 
-/// The flag of `agentleman launch` for an agent that is not in a box of koppi.
-pub const NO_BOX_FLAG: &str = "--no-box";
-/// The same for `koppi box --default`, and how a running agent shows it.
-pub const NO_BOX_ENV: &str = "KOPPI_NO_BOX";
+/// The flag of `agentleman launch` for an agent that is not in a koppi. `--no-box` is its older name.
+pub const NO_KOPPI_FLAG: &str = "--no-koppi";
+/// The same for `koppi --default`, and how a running agent shows it. The second one is the older name.
+pub const NO_KOPPI_ENV: [&str; 2] = ["NO_KOPPI", "KOPPI_NO_BOX"];
 
-/// Keeps the choice of a session without a box in its restore command.
-pub fn keep_box_choice(mut command: Vec<String>, is_without: bool) -> Vec<String> {
+/// Keeps the choice of a session without a koppi in its restore command.
+pub fn keep_koppi_choice(mut command: Vec<String>, is_without: bool) -> Vec<String> {
     let is_launch = command.get(1).is_some_and(|word| word == "launch")
         && command.get(2).is_some_and(|word| word == "--");
     if is_without && is_launch {
-        command.insert(2, NO_BOX_FLAG.to_string());
+        command.insert(2, NO_KOPPI_FLAG.to_string());
     }
     command
 }
 
-/// `AGENTLEMAN_BOX_PID` and `AGENTLEMAN_BOX_ARGS`: koppi runs the hooks of an agent in a box outside of it, where
-/// the process of the box stands for the agent. The command is JSON.
-pub fn parse_box_host(
+/// `AGENTLEMAN_KOPPI_PID` and `AGENTLEMAN_KOPPI_ARGS`: koppi runs the hooks of an agent outside of it, where
+/// the process of the koppi stands for the agent. The command is JSON.
+pub fn parse_koppi_host(
     pid: Option<&str>,
     command: Option<&str>,
 ) -> Option<(u32, String, Vec<String>)> {
@@ -4384,18 +4384,18 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_of_no_box_stays_in_the_restore_command() {
+    fn the_choice_of_no_koppi_stays_in_the_restore_command() {
         let s = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let launcher = Path::new("/b/agentleman");
         let plain = wrap_restore_command_with_launcher(launcher, s(&["claude", "--resume", "id"]));
-        assert_eq!(keep_box_choice(plain.clone(), false), plain);
-        let without = keep_box_choice(plain, true);
+        assert_eq!(keep_koppi_choice(plain.clone(), false), plain);
+        let without = keep_koppi_choice(plain, true);
         assert_eq!(
             without,
             s(&[
                 "/b/agentleman",
                 "launch",
-                "--no-box",
+                "--no-koppi",
                 "--",
                 "claude",
                 "--resume",
@@ -4409,13 +4409,13 @@ mod tests {
     }
 
     #[test]
-    fn a_box_stands_for_its_agent() {
-        let host = |command| parse_box_host(Some("42"), Some(command));
+    fn a_koppi_stands_for_its_agent() {
+        let host = |command| parse_koppi_host(Some("42"), Some(command));
         assert_eq!(host(r#"["claude","-x"]"#).unwrap().1, "claude");
         assert_eq!(host(r#"["/b/agents","codex","-x"]"#).unwrap().1, "codex");
         assert_eq!(host(r#"["zsh"]"#), None);
-        assert_eq!(parse_box_host(Some("1"), Some(r#"["claude"]"#)), None);
-        assert_eq!(parse_box_host(None, None), None);
+        assert_eq!(parse_koppi_host(Some("1"), Some(r#"["claude"]"#)), None);
+        assert_eq!(parse_koppi_host(None, None), None);
     }
 
     #[test]
