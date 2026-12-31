@@ -2140,9 +2140,10 @@ pub fn inspect_hook_host_process_from(start_pid: u32) -> HookHostProcess {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
                 host.has_tty = Some(tty_nr != 0);
-                host.is_without_koppi = crate::bookkeeping::NO_KOPPI_ENV
-                    .iter()
-                    .any(|name| parse_env_truthy(lookup_proc_environ(&environ, name)));
+                host.is_without_koppi = parse_env_truthy(lookup_proc_environ(
+                    &environ,
+                    crate::bookkeeping::NO_KOPPI_ENV,
+                ));
                 host.host_nested_delegate_env =
                     parse_env_truthy(lookup_proc_environ(&environ, "AGY_NESTED_DELEGATE"));
                 host.host_ignore_env =

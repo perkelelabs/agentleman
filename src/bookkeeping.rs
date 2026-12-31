@@ -1420,7 +1420,7 @@ fn strip_one_launch_prefix(argv: &[String]) -> Option<&[String]> {
         return None;
     }
     let rest = match rest {
-        [flag, rest @ ..] if flag == NO_KOPPI_FLAG || flag == "--no-box" => rest,
+        [flag, rest @ ..] if flag == NO_KOPPI_FLAG => rest,
         all => all,
     };
     match rest {
@@ -1429,10 +1429,10 @@ fn strip_one_launch_prefix(argv: &[String]) -> Option<&[String]> {
     }
 }
 
-/// The flag of `agentleman launch` for an agent that is not in a koppi. `--no-box` is its older name.
+/// The flag of `agentleman launch` for an agent that is not in a koppi.
 pub const NO_KOPPI_FLAG: &str = "--no-koppi";
-/// The same for `koppi --default`, and how a running agent shows it. The second one is the older name.
-pub const NO_KOPPI_ENV: [&str; 2] = ["NO_KOPPI", "KOPPI_NO_BOX"];
+/// The same for `koppi --default`, and how a running agent shows it.
+pub const NO_KOPPI_ENV: &str = "NO_KOPPI";
 
 /// Keeps the choice of a session without a koppi in its restore command.
 pub fn keep_koppi_choice(mut command: Vec<String>, is_without: bool) -> Vec<String> {

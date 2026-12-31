@@ -653,14 +653,11 @@ fn local_program(name: &str) -> Option<String> {
 }
 
 pub fn run_launch(raw_command: &[String], no_koppi: bool) -> ExitCode {
-    let is_without_koppi = no_koppi
-        || NO_KOPPI_ENV
-            .iter()
-            .any(|name| parse_env_truthy(env::var(name).ok().as_deref()));
+    let is_without_koppi = no_koppi || parse_env_truthy(env::var(NO_KOPPI_ENV).ok().as_deref());
     if is_without_koppi {
         // The agent has it in its environment, so that its hooks find the choice.
         // SAFETY: no other thread is there yet.
-        unsafe { env::set_var(NO_KOPPI_ENV[0], "1") };
+        unsafe { env::set_var(NO_KOPPI_ENV, "1") };
     }
     let stripped = strip_agentleman_launch_prefix(raw_command);
     if stripped.is_empty() {

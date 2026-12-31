@@ -468,7 +468,7 @@ enum SubCmd {
     /// Wait for network readiness, stagger cold-start bursts, and exec an agent CLI in place
     Launch {
         /// Without a koppi
-        #[arg(long, alias = "no-box")]
+        #[arg(long)]
         no_koppi: bool,
         /// Command and arguments to run (separate with `--`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
